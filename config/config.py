@@ -48,7 +48,7 @@ class Config:
         self.beta_end = 2e-2
 
         # optimization
-        self.epochs = 100
+        self.epochs = 20
         self.lr = 1e-4
         self.weight_decay = 1e-4
         self.grad_clip = 1.0
@@ -58,7 +58,7 @@ class Config:
 
         # runtime / distributed
         self.seed = 42
-        self.debug = True
+        self.debug = False
         self.dist_url = "env://"
 
         # optional log path override
