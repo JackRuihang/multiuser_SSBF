@@ -41,9 +41,9 @@ class CachedBeamformingDataset(torch.utils.data.Dataset):
 def parse_args():
     p = argparse.ArgumentParser("Offline eval for RSRP Conditional DDPM")
     p.add_argument("--ckpt", type=str, required=True)
-    p.add_argument("--split", type=str, default="val", choices=["train", "val", "test"])
+    p.add_argument("--split", type=str, default="train", choices=["train", "val", "test"])
     p.add_argument("--sample_indices", type=str, default=None, help="comma separated dataset indices within split")
-    p.add_argument("--eval_num_groups", type=int, default=4, help="how many samples to visualize when sample_indices is not set")
+    p.add_argument("--eval_num_groups", type=int, default=8, help="how many samples to visualize when sample_indices is not set")
     p.add_argument("--num_groups", type=int, default=None, help="optional dataset generation override; keep None to match training cache key")
     p.add_argument("--users_to_plot", type=str, default="0,1,2,3")
     p.add_argument("--num_inference_steps", type=int, default=1000)
@@ -96,6 +96,34 @@ def build_or_load_dataset(args):
     ds = BeamformingDataset(scenario=args.scenario, args=args, global_rank=0)
     return CachedBeamformingDataset(ds.power_measurements, ds.w_phase, ds.w_amplitude, ds.t_star, ds.sigma2, ds.user_idx)
 
+
+
+
+def apply_ckpt_train_args(args, cli_args, ckpt):
+    """Use training-time args from checkpoint by default, unless user explicitly overrides via CLI."""
+    train_args = ckpt.get("args", {}) if isinstance(ckpt, dict) else {}
+    if not isinstance(train_args, dict):
+        return args
+
+    must_match = [
+        "scenario", "folder_name", "channel_threshold", "target_snr",
+        "DFT_codebook_size", "DFT_select_codebook_size", "num_groups", "users_per_group", "seed",
+        "bs_total_power", "bs_antenna_num", "bs_antenna_spacing", "ue_antenna_num", "ofdm_selected_subcarriers",
+        "train_ratio", "val_ratio",
+        "base_channels", "channel_mults", "time_dim", "context_dim", "n_prompt_tokens",
+        "attn_depth", "heads", "dim_head", "dropout", "res_blocks_per_level", "attn_levels",
+        "context_layernorm", "use_attn_in_up", "timesteps", "beta_start", "beta_end",
+    ]
+
+    for k in must_match:
+        if getattr(cli_args, k, None) is None and k in train_args:
+            setattr(args, k, train_args[k])
+
+    if getattr(cli_args, "dataset_cache_root", None) is None and ("dataset_cache_root" in train_args):
+        args.dataset_cache_root = train_args["dataset_cache_root"]
+    if getattr(cli_args, "enable_dataset_cache", None) is None and ("enable_dataset_cache" in train_args):
+        args.enable_dataset_cache = train_args["enable_dataset_cache"]
+    return args
 
 def split_indices(n, train_ratio, val_ratio, seed):
     n_train = int(round(n * train_ratio))
@@ -216,7 +244,12 @@ def plot_timeline_for_sample(sample_name, pred_traces, gt_w, users_to_plot, cfg,
 
 
 def main():
-    args = merge_cfg(parse_args())
+    cli_args = parse_args()
+    args = merge_cfg(cli_args)
+
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    args = apply_ckpt_train_args(args, cli_args, ckpt)
+
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -270,8 +303,14 @@ def main():
     )
     ddpm = RSRPConditionalDDPM(net, timesteps=args.timesteps, beta_start=args.beta_start, beta_end=args.beta_end).to(device)
 
-    ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-    ddpm.eps_model.load_state_dict(ckpt["model"], strict=True)
+    try:
+        ddpm.load_state_dict(ckpt["model"], strict=True)
+    except RuntimeError as e:
+        raise RuntimeError(
+            f"Checkpoint/model mismatch: {e}\n"
+            f"Likely cause: checkpoint was trained with old context architecture (flatten prompt), while eval.py uses new user-token context.\n"
+            f"Please evaluate with a checkpoint trained after the context refactor, or checkout the old model code to evaluate old checkpoints."
+        )
     ddpm.eval()
 
     saved = []
