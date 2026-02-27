@@ -199,21 +199,37 @@ class Upsample1D(nn.Module):
         return self.conv(x)
 
 
-class RSRPPromptTokenizer(nn.Module):
-    def __init__(self, prompt_dim: int, context_dim: int, n_tokens: int = 8):
+class RSRPUserTokenEncoder(nn.Module):
+    """
+    Encode rsrp (B, U, K) into user tokens (B, U, context_dim),
+    then model inter-user relations with self-attention blocks.
+    """
+    def __init__(self, user_feat_dim: int, context_dim: int, heads: int = 8, dim_head: int = 32, depth: int = 1, dropout: float = 0.0):
         super().__init__()
-        self.n_tokens = n_tokens
-        self.context_dim = context_dim
-        self.proj = nn.Sequential(
-            nn.Linear(prompt_dim, context_dim * n_tokens),
+        self.in_proj = nn.Sequential(
+            nn.Linear(user_feat_dim, context_dim),
             nn.SiLU(),
-            nn.Linear(context_dim * n_tokens, context_dim * n_tokens),
+            nn.Linear(context_dim, context_dim),
         )
+        self.blocks = nn.ModuleList([
+            nn.ModuleDict({
+                "norm1": nn.LayerNorm(context_dim),
+                "attn": MultiHeadAttention(context_dim, context_dim, heads=heads, dim_head=dim_head, dropout=dropout),
+                "norm2": nn.LayerNorm(context_dim),
+                "ff": FeedForward(context_dim, mult=4, dropout=dropout),
+            })
+            for _ in range(depth)
+        ])
 
-    def forward(self, prompt: torch.Tensor) -> torch.Tensor:
-        b = prompt.shape[0]
-        x = self.proj(prompt)
-        return x.view(b, self.n_tokens, self.context_dim)
+    def forward(self, rsrp: torch.Tensor) -> torch.Tensor:
+        if rsrp.ndim != 3:
+            raise ValueError(f"rsrp must be 3D [B,U,K], got shape={tuple(rsrp.shape)}")
+        x = self.in_proj(rsrp)  # (B,U,context_dim)
+        for blk in self.blocks:
+            h = blk["norm1"](x)
+            x = x + blk["attn"](h, h)
+            x = x + blk["ff"](blk["norm2"](x))
+        return x
 
 
 def _align_1d(x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
@@ -282,6 +298,7 @@ class RSRPConditionalUNet1D(nn.Module):
         self.in_channels = in_channels
         self.time_dim = time_dim
         self.context_dim = context_dim
+        _ = n_prompt_tokens  # kept for backward-compatible ctor signature
 
         # --- time embedding ---
         self.time_emb = SinusoidalTimeEmbedding(time_dim)
@@ -291,8 +308,8 @@ class RSRPConditionalUNet1D(nn.Module):
             nn.Linear(time_dim, time_dim),
         )
 
-        # --- prompt tokens + time token -> context tokens ---
-        self.prompt_tokens = RSRPPromptTokenizer(prompt_dim, context_dim=context_dim, n_tokens=n_prompt_tokens)
+        # --- rsrp user tokens (with inter-user self-attn) + time token -> context tokens ---
+        self.user_tokens = RSRPUserTokenEncoder(prompt_dim, context_dim=context_dim, heads=heads, dim_head=dim_head, depth=max(1, attn_depth), dropout=dropout)
         self.time_to_context = nn.Linear(time_dim, context_dim)
         self.context_norm = nn.LayerNorm(context_dim) if context_layernorm else nn.Identity()
 
@@ -396,19 +413,19 @@ class RSRPConditionalUNet1D(nn.Module):
     def _build_context(self, t_emb: torch.Tensor, rsrp_prompt: torch.Tensor) -> torch.Tensor:
         """
         t_emb: (B, time_dim)
-        rsrp_prompt: (B, prompt_dim)
-        returns context: (B, 1+n_prompt_tokens, context_dim)
+        rsrp_prompt: (B, U, K)
+        returns context: (B, 1+U, context_dim)
         """
-        prompt_tokens = self.prompt_tokens(rsrp_prompt)               # (B, n_tokens, context_dim)
+        user_tokens = self.user_tokens(rsrp_prompt)                   # (B, U, context_dim)
         time_token = self.time_to_context(t_emb)[:, None, :]          # (B, 1, context_dim)
-        context = torch.cat([time_token, prompt_tokens], dim=1)       # (B, 1+n_tokens, context_dim)
+        context = torch.cat([time_token, user_tokens], dim=1)         # (B, 1+U, context_dim)
         return self.context_norm(context)
 
     def forward(self, x_t: torch.Tensor, t: torch.Tensor, rsrp_prompt: torch.Tensor) -> torch.Tensor:
         """
         x_t: (B, in_channels, L)
         t:   (B,)
-        rsrp_prompt: (B, prompt_dim)
+        rsrp_prompt: (B, U, K)
         """
         # time embedding
         t_emb = self.time_mlp(self.time_emb(t))                       # (B, time_dim)
@@ -740,13 +757,13 @@ class RSRPConditionalDDPM(nn.Module):
 if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    b, k, m, b_probe = 2, 4, 64, 8
+    b, u, k, m = 2, 6, 8, 64
     x0 = torch.randn(b, 2 * k, m, device=device)
-    rsrp = torch.randn(b, k * b_probe, device=device)
+    rsrp = torch.randn(b, u, k, device=device)
 
     net = RSRPConditionalUNet1D(
         in_channels=2 * k,
-        prompt_dim=k * b_probe,
+        prompt_dim=k,
         base_channels=64,
         channel_mults=(1, 2, 4, 8),
         time_dim=256,
@@ -766,7 +783,7 @@ if __name__ == "__main__":
         input_size=[
             (b, 2 * k, m),     # x_t
             (b,),            # t
-            (b, k * b_probe)  # rsrp_prompt
+            (b, u, k)  # rsrp_prompt
         ],
         col_names=["input_size", "output_size", "num_params", "trainable"],
         device=device

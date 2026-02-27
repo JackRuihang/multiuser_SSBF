@@ -318,7 +318,7 @@ def main():
     target = sample["target_w_phase_amp"]
     k, _, m = target.shape
     in_channels = 2 * k
-    prompt_dim = int(in_power.numel())
+    prompt_dim = int(in_power.shape[-1])
 
     net = RSRPConditionalUNet1D(in_channels=in_channels, prompt_dim=prompt_dim, base_channels=args.base_channels,
                                 channel_mults=tuple(args.channel_mults), time_dim=args.time_dim, context_dim=args.context_dim,
@@ -356,7 +356,7 @@ def main():
         for batch_idx, batch in enumerate(train_loader):
             x0, prompt = batch_to_model_tensors(batch, device)
             if batch_idx == 0:
-                assert prompt.ndim == 2 and prompt.shape[1] == prompt_dim
+                assert prompt.ndim == 3 and prompt.shape[-1] == prompt_dim, f"prompt shape mismatch: {tuple(prompt.shape)} vs (*,U,{prompt_dim})"
                 assert x0.shape[1] == in_channels and x0.shape[2] == m
 
             optimizer.zero_grad(set_to_none=True)
