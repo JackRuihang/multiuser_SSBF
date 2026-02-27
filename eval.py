@@ -158,6 +158,35 @@ def beam_pattern_db(w_u, d_lambda=0.5, theta_deg=None, db_floor=-40):
     return theta_deg, bp_db
 
 
+
+
+def beam_pattern_db_nonconvex_style(w_u, d_lambda=0.5, theta_deg=None, db_floor=-40):
+    """Match the style used in dataset/nonconvex_solver.py plot_beam_pattern_polar_compare."""
+    if theta_deg is None:
+        theta_deg = np.linspace(-90, 90, 361)
+    m = w_u.shape[-1]
+    n = np.arange(m).reshape(-1, 1)
+    array_response = np.exp(1j * 2 * np.pi * d_lambda * n * np.sin(np.deg2rad(theta_deg)))
+    bp = np.abs((w_u.reshape(1, -1) @ array_response).flatten())
+    eps = 1e-12
+    bp_db = 20 * np.log10(bp + eps)
+    bp_db -= np.max(bp_db)
+    bp_db = np.maximum(bp_db, db_floor)
+    return theta_deg, bp_db
+
+
+def compare_bp_numeric(w, users_to_plot, d_lambda=0.5, theta_deg=None, db_floor=-40):
+    metrics = []
+    for u in users_to_plot:
+        _, a = beam_pattern_db(w[u], d_lambda=d_lambda, theta_deg=theta_deg, db_floor=db_floor)
+        _, b = beam_pattern_db_nonconvex_style(w[u], d_lambda=d_lambda, theta_deg=theta_deg, db_floor=db_floor)
+        diff = a - b
+        rmse = float(np.sqrt(np.mean(diff ** 2)))
+        max_abs = float(np.max(np.abs(diff)))
+        corr = float(np.corrcoef(a, b)[0, 1]) if (np.std(a) > 1e-12 and np.std(b) > 1e-12) else 1.0
+        metrics.append({"user": int(u), "rmse_db": rmse, "max_abs_db": max_abs, "corr": corr})
+    return metrics
+
 def parse_int_list(s):
     if s is None or str(s).strip() == "":
         return []
@@ -314,6 +343,7 @@ def main():
     ddpm.eval()
 
     saved = []
+    numeric_checks = []
     for li in local_ids:
         ds_idx = split_idx[li]
         batch = dataset[ds_idx]
@@ -333,6 +363,18 @@ def main():
         sample_name = f"split-{args.split}_local{li:03d}_ds{ds_idx:05d}"
         out_png = plot_timeline_for_sample(sample_name, traces, gt_w, users_to_plot, args, args.out_dir)
         saved.append({"sample": sample_name, "index": int(ds_idx), "image": out_png})
+
+        bp_metrics = compare_bp_numeric(
+            gt_w,
+            users_to_plot=users_to_plot,
+            d_lambda=float(getattr(args, "bs_antenna_spacing", 0.5)),
+            theta_deg=np.linspace(-90, 90, 361),
+            db_floor=-40,
+        )
+        numeric_checks.append({"sample": sample_name, "index": int(ds_idx), "metrics": bp_metrics})
+        for m_item in bp_metrics:
+            log_info("[BP-CHECK] sample=" + sample_name + " metrics=" + str(m_item))
+
         log_info(f"[Saved] {out_png}")
 
     with open(os.path.join(args.out_dir, "meta.json"), "w", encoding="utf-8") as f:
@@ -344,6 +386,9 @@ def main():
             "users_to_plot": users_to_plot,
             "saved": saved,
         }, f, ensure_ascii=False, indent=2)
+
+    with open(os.path.join(args.out_dir, "compare_metrics.json"), "w", encoding="utf-8") as f:
+        json.dump({"checks": numeric_checks}, f, ensure_ascii=False, indent=2)
 
     log_info(f"Done. outputs in {args.out_dir}")
 
