@@ -236,7 +236,7 @@ def make_loader(dataset, batch_size, num_workers, pin_memory, distributed, rank,
 
 
 def batch_to_model_tensors(batch, device):
-    prompt = batch["input_power"].to(device=device).reshape(batch["input_power"].shape[0], -1)
+    prompt = batch["input_power"].to(device=device)
     y = batch["target_w_phase_amp"].to(device=device)
     b, k, two, m = y.shape
     if two != 2:
