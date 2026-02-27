@@ -520,11 +520,11 @@ def plot_beam_pattern_polar_compare(
         eps = 1e-12
         bp1_db = 20 * np.log10(bp1 + eps)
         bp2_db = 20 * np.log10(bp2 + eps)
-        bp1_db -= np.max(bp1_db)
-        bp2_db -= np.max(bp2_db)
+        # bp1_db -= np.max(bp1_db)  # disabled: keep raw dB for inspection
+        # bp2_db -= np.max(bp2_db)  # disabled: keep raw dB for inspection
 
-        bp1_db = np.maximum(bp1_db, db_floor)
-        bp2_db = np.maximum(bp2_db, db_floor)
+        # bp1_db = np.maximum(bp1_db, db_floor)  # disabled: no floor clipping
+        # bp2_db = np.maximum(bp2_db, db_floor)  # disabled: no floor clipping
 
         ax.plot(theta_rad, bp1_db, linewidth=2, label="MRT")
         ax.plot(theta_rad, bp2_db, linewidth=2, linestyle="--", label="SINR-opt")
@@ -534,7 +534,7 @@ def plot_beam_pattern_polar_compare(
         ax.set_theta_zero_location('N')
         ax.set_theta_direction('anticlockwise')
 
-        ax.set_rlim(db_floor, 0)
+        # ax.set_rlim(db_floor, 0)  # disabled for raw-view
         ax.grid(True, alpha=0.6)
 
         ax.set_xticks(np.linspace(-np.pi/2, np.pi/2, 7))
