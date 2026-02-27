@@ -313,9 +313,14 @@ def main():
     train_loader, train_sampler = make_loader(train_ds, args.batch_size, args.num_workers, args.pin_memory, distributed, rank, True)
     val_loader, val_sampler = make_loader(val_ds, args.batch_size, args.num_workers, args.pin_memory, distributed, rank, False)
 
+    if is_main(rank):
+        log_info(f"Dataset sizes: train={len(train_ds)}, val={len(val_ds)}, test={len(test_ds)}")
+
     sample = train_ds[0]
     in_power = sample["input_power"]
     target = sample["target_w_phase_amp"]
+    if is_main(rank):
+        log_info(f"Sample shapes: input_power={tuple(in_power.shape)}, target_w_phase_amp={tuple(target.shape)}")
     k, _, m = target.shape
     in_channels = 2 * k
     prompt_dim = int(in_power.shape[-1])
@@ -326,6 +331,21 @@ def main():
                                 dim_head=args.dim_head, dropout=args.dropout, res_blocks_per_level=args.res_blocks_per_level,
                                 attn_levels=parse_attn_levels(args.attn_levels), context_layernorm=args.context_layernorm,
                                 use_attn_in_up=args.use_attn_in_up)
+    if is_main(rank):
+        model_stats = summary(
+            net,
+            input_size=[
+                (args.batch_size, in_channels, m),
+                (args.batch_size,),
+                (args.batch_size, *tuple(in_power.shape)),
+            ],
+            col_names=["input_size", "output_size", "num_params", "trainable"],
+            depth=4,
+            device=device,
+            verbose=0,
+        )
+        log_info(str(model_stats))
+
     ddpm = RSRPConditionalDDPM(net, timesteps=args.timesteps, beta_start=args.beta_start, beta_end=args.beta_end).to(device)
 
     if distributed:
