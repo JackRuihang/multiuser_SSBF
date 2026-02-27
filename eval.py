@@ -43,7 +43,8 @@ def parse_args():
     p.add_argument("--ckpt", type=str, required=True)
     p.add_argument("--split", type=str, default="val", choices=["train", "val", "test"])
     p.add_argument("--sample_indices", type=str, default=None, help="comma separated dataset indices within split")
-    p.add_argument("--num_groups", type=int, default=4)
+    p.add_argument("--eval_num_groups", type=int, default=4, help="how many samples to visualize when sample_indices is not set")
+    p.add_argument("--num_groups", type=int, default=None, help="optional dataset generation override; keep None to match training cache key")
     p.add_argument("--users_to_plot", type=str, default="0,1,2,3")
     p.add_argument("--num_inference_steps", type=int, default=1000)
     p.add_argument("--save_steps", type=str, default="1000,800,600,400,200,0")
@@ -229,10 +230,13 @@ def main():
     idx_map = split_indices(len(dataset), args.train_ratio, args.val_ratio, args.seed)
     split_idx = idx_map[args.split]
 
+    if len(split_idx) == 0:
+        raise ValueError(f"split={args.split} is empty (dataset size={len(dataset)}). Use --split train or increase dataset size/cache key match.")
+
     if args.sample_indices:
         local_ids = parse_int_list(args.sample_indices)
     else:
-        local_ids = list(range(min(args.num_groups, len(split_idx))))
+        local_ids = list(range(min(args.eval_num_groups, len(split_idx))))
 
     users_to_plot = parse_int_list(args.users_to_plot)
     save_steps = parse_int_list(args.save_steps)
