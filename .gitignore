@@ -1,0 +1,36 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual env / local tooling
+.venv/
+venv/
+.env
+
+# Logs
+log/
+logs/
+*.log
+
+# Training artifacts
+checkpoint*.pth
+checkpoint*.pt
+*.ckpt
+*.safetensors
+runs/
+outputs/
+output/
+
+# Dataset/model cache artifacts
+dataset_cache/
+*.npz
+*.npy
+
+# Large local scenario assets (keep code only)
+deepmimo_scenarios/
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
