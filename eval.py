@@ -182,6 +182,7 @@ def compute_sinr_stats(H, W, sigma2, eps=1e-30):
     desired = np.diag(Pmat)
     interf = Pmat.sum(axis=1) - desired
     sinr = desired / (interf + float(sigma2) + eps)
+    sum_rate = float(np.sum(np.log2(1.0 + sinr)))
     return {
         "sinr_user": sinr,
         "sinr_min": float(np.min(sinr)),
@@ -190,6 +191,7 @@ def compute_sinr_stats(H, W, sigma2, eps=1e-30):
         "sinr_min_db": float(10 * np.log10(np.min(sinr) + eps)),
         "sinr_med_db": float(10 * np.log10(np.median(sinr) + eps)),
         "sinr_mean_db": float(10 * np.log10(np.mean(sinr) + eps)),
+        "sum_rate": sum_rate,
     }
 
 
