@@ -3,8 +3,9 @@ import json
 import hashlib
 import os
 import random
+import time
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 import torch
@@ -14,10 +15,11 @@ from torch.utils.data import DataLoader, random_split, Subset
 from torch.utils.data.distributed import DistributedSampler
 from torch.utils.tensorboard import SummaryWriter
 from torchinfo import summary
+from tqdm.auto import tqdm
 
 from config.config import Config
 from config.logging_config import setup_logging, log_info
-from dataset.dataset import BeamformingDataset
+from dataset.dataset import BeamformingDataset, run_debug_analyses
 from models.rsrp_cond_ddpm import RSRPConditionalUNet1D, RSRPConditionalDDPM
 
 
@@ -72,6 +74,8 @@ def parse_args():
     p.add_argument("--enable_dataset_cache", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--dataset_cache_root", type=str, default=None)
     p.add_argument("--enable_output_keying", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--print_model_summary", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--show_tqdm", action=argparse.BooleanOptionalAction, default=None)
     return p.parse_args()
 
 
@@ -88,8 +92,14 @@ def init_distributed():
         world_size = int(os.environ["WORLD_SIZE"])
         local_rank = int(os.environ["LOCAL_RANK"])
         torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl", init_method="env://", rank=rank, world_size=world_size)
-        dist.barrier()
+        dist.init_process_group(
+            backend="nccl",
+            init_method="env://",
+            rank=rank,
+            world_size=world_size,
+            timeout=timedelta(hours=4),
+        )
+        dist.barrier(device_ids=[local_rank])
         return True, rank, world_size, local_rank
     return False, 0, 1, 0
 
@@ -118,6 +128,7 @@ def merge_cfg(args):
         "epochs": 100, "lr": 1e-4, "weight_decay": 1e-4, "grad_clip": 1.0,
         "amp": True, "seed": 42, "save_every": 5, "dist_url": "env://",
         "enable_dataset_cache": True, "dataset_cache_root": None, "enable_output_keying": True,
+        "print_model_summary": False, "show_tqdm": True,
     }
     for k, v in defaults.items():
         if getattr(args, k, None) is None:
@@ -180,18 +191,37 @@ def build_or_load_dataset(args, rank):
                 "t_star": ds.t_star,
                 "sigma2": ds.sigma2,
                 "user_idx": ds.user_idx,
+                "H_group": ds.H_group,
+                "W_group": ds.W_group,
             }, cache_pt)
             with open(cache_pt.parent / "meta.json", "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
             log_info(f"[CACHE] saved dataset to {cache_pt}")
+
+        if rank != 0 and (not cache_pt.exists()):
+            t0 = time.time()
+            log_info(f"[CACHE] rank{rank} waiting for rank0 to build cache: {cache_pt}")
+            while (not cache_pt.exists()) and (time.time() - t0 < 4 * 3600):
+                time.sleep(5)
+            if not cache_pt.exists():
+                raise RuntimeError(f"[CACHE] timeout waiting for cache file: {cache_pt}")
+
         dist.barrier()
         obj = torch.load(cache_pt, map_location="cpu", weights_only=False)
+        if ("H_group" in obj) and ("W_group" in obj):
+            run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=rank)
+        elif getattr(args, "debug", False) and (rank == 0):
+            log_info("[CACHE DEBUG] cache missing H_group/W_group, skip debug analyses.")
         return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"])
 
     if args.enable_dataset_cache and cache_pt.exists():
         obj = torch.load(cache_pt, map_location="cpu", weights_only=False)
         if rank == 0:
             log_info(f"[CACHE] loaded dataset from {cache_pt}")
+        if ("H_group" in obj) and ("W_group" in obj):
+            run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=rank)
+        elif getattr(args, "debug", False) and (rank == 0):
+            log_info("[CACHE DEBUG] cache missing H_group/W_group, skip debug analyses.")
         return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"])
 
     ds = BeamformingDataset(scenario=args.scenario, args=args, global_rank=rank)
@@ -205,6 +235,8 @@ def build_or_load_dataset(args, rank):
             "t_star": ds.t_star,
             "sigma2": ds.sigma2,
             "user_idx": ds.user_idx,
+            "H_group": ds.H_group,
+            "W_group": ds.W_group,
         }, cache_pt)
         with open(cache_pt.parent / "meta.json", "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -230,8 +262,9 @@ def _output_run_key(args):
 
 
 def make_loader(dataset, batch_size, num_workers, pin_memory, distributed, rank, shuffle):
-    sampler = DistributedSampler(dataset, num_replicas=dist.get_world_size(), rank=rank, shuffle=shuffle, drop_last=shuffle) if distributed else None
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=(sampler is None and shuffle), sampler=sampler, num_workers=num_workers, pin_memory=pin_memory, drop_last=shuffle, persistent_workers=(num_workers > 0))
+    drop_last = bool(shuffle and (len(dataset) >= batch_size))
+    sampler = DistributedSampler(dataset, num_replicas=dist.get_world_size(), rank=rank, shuffle=shuffle, drop_last=drop_last) if distributed else None
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=(sampler is None and shuffle), sampler=sampler, num_workers=num_workers, pin_memory=pin_memory, drop_last=drop_last, persistent_workers=(num_workers > 0))
     return loader, sampler
 
 
@@ -245,7 +278,7 @@ def batch_to_model_tensors(batch, device):
     return x0, prompt
 
 
-def save_ckpt(path, ddpm, optimizer, scaler, scheduler, epoch, args):
+def save_ckpt(path, ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=None, best_epoch=None):
     torch.save({
         "model": ddpm.state_dict(),
         "optimizer": optimizer.state_dict(),
@@ -254,6 +287,8 @@ def save_ckpt(path, ddpm, optimizer, scaler, scheduler, epoch, args):
         "epoch": epoch,
         "args": vars(args),
         "saved_at": datetime.now().isoformat(),
+        "best_val_loss": best_val_loss,
+        "best_epoch": best_epoch,
     }, path)
 
 
@@ -297,18 +332,36 @@ def main():
     n_val = int(round(n * args.val_ratio))
     n_test = n - n_train - n_val
     if distributed:
+        # Use object broadcast to avoid NCCL CPU-tensor broadcast error.
         if rank == 0:
-            perm = torch.randperm(n, generator=torch.Generator(device=device).manual_seed(args.seed), device=device)
+            perm_obj = [torch.randperm(n, generator=torch.Generator().manual_seed(args.seed), dtype=torch.long).tolist()]
         else:
-            perm = torch.empty(n, dtype=torch.long, device=device)
-        dist.broadcast(perm, src=0)
-        perm = perm.cpu().tolist()
+            perm_obj = [None]
+        dist.broadcast_object_list(perm_obj, src=0)
+        perm = perm_obj[0]
     else:
         perm = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed)).tolist()
 
-    train_ds = Subset(dataset, perm[:n_train])
-    val_ds = Subset(dataset, perm[n_train:n_train + n_val])
-    test_ds = Subset(dataset, perm[n_train + n_val:])
+    train_indices = perm[:n_train]
+    val_indices = perm[n_train:n_train + n_val]
+    test_indices = perm[n_train + n_val:]
+
+    train_ds = Subset(dataset, train_indices)
+    val_ds = Subset(dataset, val_indices)
+    test_ds = Subset(dataset, test_indices)
+
+    if is_main(rank):
+        split_obj = {
+            "n": int(n),
+            "seed": int(args.seed),
+            "train_ratio": float(args.train_ratio),
+            "val_ratio": float(args.val_ratio),
+            "train_indices": [int(i) for i in train_indices],
+            "val_indices": [int(i) for i in val_indices],
+            "test_indices": [int(i) for i in test_indices],
+        }
+        with open(os.path.join(args.output_folder, "split_indices.json"), "w", encoding="utf-8") as f:
+            json.dump(split_obj, f, ensure_ascii=False, indent=2)
 
     train_loader, train_sampler = make_loader(train_ds, args.batch_size, args.num_workers, args.pin_memory, distributed, rank, True)
     val_loader, val_sampler = make_loader(val_ds, args.batch_size, args.num_workers, args.pin_memory, distributed, rank, False)
@@ -331,7 +384,7 @@ def main():
                                 dim_head=args.dim_head, dropout=args.dropout, res_blocks_per_level=args.res_blocks_per_level,
                                 attn_levels=parse_attn_levels(args.attn_levels), context_layernorm=args.context_layernorm,
                                 use_attn_in_up=args.use_attn_in_up)
-    if is_main(rank):
+    if is_main(rank) and getattr(args, "print_model_summary", False):
         model_stats = summary(
             net,
             input_size=[
@@ -356,6 +409,8 @@ def main():
     scaler = torch.amp.GradScaler("cuda", enabled=(args.amp and device.type == "cuda"))
 
     start_epoch = 0
+    best_val_loss = float("inf")
+    best_epoch = -1
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         target_model = ddpm.module if isinstance(ddpm, DDP) else ddpm
@@ -366,6 +421,8 @@ def main():
         if ckpt.get("scheduler") is not None:
             scheduler.load_state_dict(ckpt["scheduler"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
+        best_val_loss = float(ckpt.get("best_val_loss", best_val_loss))
+        best_epoch = int(ckpt.get("best_epoch", best_epoch))
 
     for epoch in range(start_epoch, args.epochs):
         if distributed and train_sampler is not None:
@@ -373,7 +430,10 @@ def main():
 
         ddpm.train()
         running, count = 0.0, 0
-        for batch_idx, batch in enumerate(train_loader):
+        train_iter = train_loader
+        if is_main(rank) and getattr(args, "show_tqdm", True):
+            train_iter = tqdm(train_loader, desc=f"Epoch {epoch:03d} [train]", leave=False)
+        for batch_idx, batch in enumerate(train_iter):
             x0, prompt = batch_to_model_tensors(batch, device)
             if batch_idx == 0:
                 assert prompt.ndim == 3 and prompt.shape[-1] == prompt_dim, f"prompt shape mismatch: {tuple(prompt.shape)} vs (*,U,{prompt_dim})"
@@ -403,7 +463,10 @@ def main():
             torch.cuda.manual_seed_all(args.seed + epoch)
         v_running, v_count = 0.0, 0
         with torch.no_grad():
-            for batch in val_loader:
+            val_iter = val_loader
+            if is_main(rank) and getattr(args, "show_tqdm", True):
+                val_iter = tqdm(val_loader, desc=f"Epoch {epoch:03d} [val]", leave=False)
+            for batch in val_iter:
                 x0, prompt = batch_to_model_tensors(batch, device)
                 vloss = ddpm.module.training_loss(x0, prompt) if isinstance(ddpm, DDP) else ddpm.training_loss(x0, prompt)
                 v_running += float(vloss.item())
@@ -425,9 +488,16 @@ def main():
                 writer.add_scalar("loss/train", train_loss, epoch)
                 writer.add_scalar("loss/val", val_loss, epoch)
                 writer.add_scalar("lr", lr_now, epoch)
-            save_ckpt(os.path.join(args.output_folder, "checkpoint-last.pth"), ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args)
+
+            if val_loss < best_val_loss:
+                best_val_loss = float(val_loss)
+                best_epoch = int(epoch)
+                save_ckpt(os.path.join(args.output_folder, "checkpoint-best.pth"), ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
+                log_info(f"[BEST] epoch {epoch:03d} | val_loss={best_val_loss:.6f} -> checkpoint-best.pth")
+
+            save_ckpt(os.path.join(args.output_folder, "checkpoint-last.pth"), ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
             if (epoch + 1) % args.save_every == 0:
-                save_ckpt(os.path.join(args.output_folder, f"checkpoint-ep{epoch+1:03d}.pth"), ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args)
+                save_ckpt(os.path.join(args.output_folder, f"checkpoint-ep{epoch+1:03d}.pth"), ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
 
     if is_main(rank) and writer is not None:
         writer.close()
