@@ -9,6 +9,8 @@ MEM_RATIO=0.85
 MAT_SIZE=2048
 LOCK_EXCLUSIVE=1
 RESTORE_ON_EXIT=0
+SUDO_KEEPALIVE=1
+SUDO_KEEPALIVE_PID=""
 
 log() { echo "[$(date '+%F %T')] $*"; }
 
@@ -24,6 +26,8 @@ while [[ $# -gt 0 ]]; do
     --no-lock-exclusive) LOCK_EXCLUSIVE=0; shift 1 ;;
     --restore-on-exit) RESTORE_ON_EXIT=1; shift 1 ;;
     --no-restore-on-exit) RESTORE_ON_EXIT=0; shift 1 ;;
+    --sudo-keepalive) SUDO_KEEPALIVE=1; shift 1 ;;
+    --no-sudo-keepalive) SUDO_KEEPALIVE=0; shift 1 ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
@@ -75,8 +79,24 @@ done
 
 log "selected GPUs: ${PICKED[*]}"
 
+if [[ "$LOCK_EXCLUSIVE" -eq 1 && "$SUDO_KEEPALIVE" -eq 1 ]]; then
+  log "sudo pre-auth for GPU mode changes (enter password once)"
+  sudo -v
+  (
+    while true; do
+      sudo -n true >/dev/null 2>&1 || exit 0
+      sleep 60
+    done
+  ) &
+  SUDO_KEEPALIVE_PID=$!
+  log "sudo keepalive started: pid=$SUDO_KEEPALIVE_PID"
+fi
+
 cleanup() {
   set +e
+  if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
+    kill "$SUDO_KEEPALIVE_PID" >/dev/null 2>&1 || true
+  fi
   if [[ "$LOCK_EXCLUSIVE" -eq 1 && "$RESTORE_ON_EXIT" -eq 1 ]]; then
     for g in "${PICKED[@]:-}"; do
       sudo nvidia-smi -i "$g" -c DEFAULT >/dev/null 2>&1 || true
