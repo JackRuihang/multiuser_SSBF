@@ -586,6 +586,8 @@ def main():
             "sinr_opt": {k: v for k, v in st_sinr.items() if k != "sinr_user"},
             "mrt": {k: v for k, v in st_mrt.items() if k != "sinr_user"},
             "gain_min_pred_over_mrt": float((st_pred["sinr_min"] + 1e-30) / (st_mrt["sinr_min"] + 1e-30)),
+            "pred_vs_mrt_min_db": float(st_pred["sinr_min_db"] - st_mrt["sinr_min_db"]),
+            "pred_vs_wsinr_min_db": float(st_pred["sinr_min_db"] - st_sinr["sinr_min_db"]),
             "gap_min_pred_to_opt_db": float(st_pred["sinr_min_db"] - st_sinr["sinr_min_db"]),
         }
         eval_metrics.append(mrec)
@@ -633,6 +635,46 @@ def main():
 
     with open(os.path.join(args.out_dir, "eval_phase_amp_metrics.json"), "w", encoding="utf-8") as f:
         json.dump({"metrics": phase_amp_metrics}, f, ensure_ascii=False, indent=2)
+
+    if len(eval_metrics) > 0:
+        import numpy as _np
+        pred_vs_mrt = _np.array([m["pred_vs_mrt_min_db"] for m in eval_metrics], dtype=float)
+        pred_vs_opt = _np.array([m["pred_vs_wsinr_min_db"] for m in eval_metrics], dtype=float)
+        pred_min = _np.array([m["pred"]["sinr_min_db"] for m in eval_metrics], dtype=float)
+        mrt_min = _np.array([m["mrt"]["sinr_min_db"] for m in eval_metrics], dtype=float)
+        opt_min = _np.array([m["sinr_opt"]["sinr_min_db"] for m in eval_metrics], dtype=float)
+
+        summary = {
+            "n_samples": int(len(eval_metrics)),
+            "pred_min_sinr_db": {
+                "mean": float(_np.mean(pred_min)),
+                "p50": float(_np.percentile(pred_min, 50)),
+                "p90": float(_np.percentile(pred_min, 90)),
+            },
+            "pred_vs_mrt_min_db": {
+                "mean": float(_np.mean(pred_vs_mrt)),
+                "p50": float(_np.percentile(pred_vs_mrt, 50)),
+                "p90": float(_np.percentile(pred_vs_mrt, 90)),
+            },
+            "pred_vs_wsinr_min_db": {
+                "mean": float(_np.mean(pred_vs_opt)),
+                "p50": float(_np.percentile(pred_vs_opt, 50)),
+                "p90": float(_np.percentile(pred_vs_opt, 90)),
+            },
+            "mrt_min_sinr_db": {"mean": float(_np.mean(mrt_min))},
+            "wsinr_min_sinr_db": {"mean": float(_np.mean(opt_min))},
+        }
+        with open(os.path.join(args.out_dir, "eval_sinr_summary.json"), "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+        log_info(
+            "[SUMMARY] "
+            f"pred_min(mean/p50/p90)={summary['pred_min_sinr_db']['mean']:.2f}/"
+            f"{summary['pred_min_sinr_db']['p50']:.2f}/{summary['pred_min_sinr_db']['p90']:.2f} dB | "
+            f"pred_vs_mrt(mean/p50/p90)={summary['pred_vs_mrt_min_db']['mean']:.2f}/"
+            f"{summary['pred_vs_mrt_min_db']['p50']:.2f}/{summary['pred_vs_mrt_min_db']['p90']:.2f} dB | "
+            f"pred_vs_wsinr(mean/p50/p90)={summary['pred_vs_wsinr_min_db']['mean']:.2f}/"
+            f"{summary['pred_vs_wsinr_min_db']['p50']:.2f}/{summary['pred_vs_wsinr_min_db']['p90']:.2f} dB"
+        )
 
     log_info(f"Done. outputs in {args.out_dir}")
 
