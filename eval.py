@@ -442,7 +442,7 @@ def main():
         save_steps = list(range(args.num_inference_steps, -1, -100))
         if 0 not in save_steps:
             save_steps.append(0)
-    log_info(f"Eval split={args.split}, samples={local_ids}, users={users_to_plot}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}")
+    log_info(f"Eval split={args.split}, samples={local_ids}, users_req={users_to_plot_raw}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}")
 
     first = dataset[split_idx[local_ids[0]]]
     target = first["target_w_phase_amp"]
