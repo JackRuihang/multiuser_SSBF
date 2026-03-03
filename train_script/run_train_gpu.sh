@@ -46,6 +46,19 @@ cd /home/ruihang/DeepMIMO/DeepMIMO/clawbot_codes
 
 command -v nvidia-smi >/dev/null 2>&1 || { echo "nvidia-smi not found" >&2; exit 1; }
 
+if [[ "$LOCK_EXCLUSIVE" -eq 1 && "$SUDO_KEEPALIVE" -eq 1 ]]; then
+  log "sudo pre-auth now (enter password once; script will keep it alive while waiting)"
+  sudo -v
+  (
+    while true; do
+      sudo -n true >/dev/null 2>&1 || exit 0
+      sleep 60
+    done
+  ) &
+  SUDO_KEEPALIVE_PID=$!
+  log "sudo keepalive started: pid=$SUDO_KEEPALIVE_PID"
+fi
+
 pick_two_free() {
   local rows pmon idx mem util busy
   rows=$(nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader,nounits | tr -d ' ')
@@ -78,19 +91,6 @@ while true; do
 done
 
 log "selected GPUs: ${PICKED[*]}"
-
-if [[ "$LOCK_EXCLUSIVE" -eq 1 && "$SUDO_KEEPALIVE" -eq 1 ]]; then
-  log "sudo pre-auth for GPU mode changes (enter password once)"
-  sudo -v
-  (
-    while true; do
-      sudo -n true >/dev/null 2>&1 || exit 0
-      sleep 60
-    done
-  ) &
-  SUDO_KEEPALIVE_PID=$!
-  log "sudo keepalive started: pid=$SUDO_KEEPALIVE_PID"
-fi
 
 cleanup() {
   set +e
