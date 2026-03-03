@@ -436,7 +436,7 @@ def main():
     else:
         local_ids = list(range(min(args.eval_num_groups, len(split_idx))))
 
-    users_to_plot = parse_int_list(args.users_to_plot)
+    users_to_plot_raw = parse_int_list(args.users_to_plot)
     save_steps = parse_int_list(args.save_steps)
     if len(save_steps) == 0:
         save_steps = list(range(args.num_inference_steps, -1, -100))
@@ -450,8 +450,16 @@ def main():
     k, _, m = target.shape
     in_channels = 2 * k
     prompt_dim = int(in_power.shape[-1])
-    if not users_to_plot:
+
+    # Clamp users_to_plot to valid range [0, k-1].
+    if not users_to_plot_raw:
         users_to_plot = list(range(min(k, 4)))
+    else:
+        users_to_plot = [u for u in users_to_plot_raw if 0 <= int(u) < k]
+        if len(users_to_plot) == 0:
+            users_to_plot = list(range(min(k, 4)))
+        if len(users_to_plot) < len(users_to_plot_raw):
+            log_info(f"[PLOT USERS] requested={users_to_plot_raw}, valid={users_to_plot} (K={k})")
 
     net = RSRPConditionalUNet1D(
         in_channels=in_channels,
