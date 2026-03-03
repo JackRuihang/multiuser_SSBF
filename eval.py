@@ -54,6 +54,7 @@ def parse_args():
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--num_candidates", type=int, default=1, help="number of stochastic diffusion samples per group")
     p.add_argument("--candidate_select_metric", type=str, default="min_sinr", choices=["min_sinr", "sum_rate"], help="metric to select best candidate")
+    p.add_argument("--full_split_metrics", action=argparse.BooleanOptionalAction, default=True, help="compute metrics over full split (train/val/test)")
     p.add_argument("--out_dir", type=str, default=None)
     p.add_argument("--split_indices_path", type=str, default=None, help="path to split_indices.json from training run")
 
@@ -617,6 +618,85 @@ def main():
         log_info(f"[Saved] {out_png}")
         log_info(f"[Saved] {diff_png}")
 
+    full_eval_metrics = []
+    if args.full_split_metrics:
+        log_info(f"[FULL] start full-split metrics over {len(split_idx)} samples (no extra plotting)")
+        base_seed_full = int(args.seed if args.seed is not None else 0)
+        for pos, ds_idx in enumerate(split_idx):
+            if (pos + 1) % max(1, len(split_idx) // 10) == 0 or pos == 0:
+                log_info(f"[FULL] progress {pos+1}/{len(split_idx)}")
+            batch = dataset[ds_idx]
+            prompt = batch["input_power"].unsqueeze(0).to(device)
+            gt_phase_amp = batch["target_w_phase_amp"].cpu().numpy()
+            gt_w = phase_amp_to_w(gt_phase_amp)
+            H = (batch["H_group"].cpu().numpy() if batch["H_group"] is not None else None)
+            if H is None:
+                raise RuntimeError("H_group is required for full-split metrics. Please rebuild cache with H_group.")
+            w_mrt = make_mrt_equal_power_from_H(H, float(args.bs_total_power))
+
+            P_total = float(getattr(args, "bs_total_power", 1.0))
+            gt_w_n = normalize_total_power(gt_w, P_total=P_total)
+            w_mrt_n = normalize_total_power(w_mrt, P_total=P_total)
+            sigma2 = float(batch["sigma2"].item())
+            st_sinr = compute_sinr_stats(H, gt_w_n, sigma2)
+            st_mrt = compute_sinr_stats(H, w_mrt_n, sigma2)
+
+            cand_records = []
+            best_seed = None
+            best_score = -1e30
+            st_pred = None
+            for ci in range(int(max(1, args.num_candidates))):
+                cand_seed = base_seed_full + int(pos) * 1000 + int(ci)
+                traces_c, _ = sample_with_trace(
+                    ddpm=ddpm,
+                    rsrp_prompt=prompt,
+                    out_shape=(1, in_channels, m),
+                    num_inference_steps=args.num_inference_steps,
+                    save_steps=[0],
+                    seed=cand_seed,
+                    device=str(device),
+                )
+                x0_c = traces_c[0][0]
+                k_c = x0_c.shape[0] // 2
+                phase_c = x0_c[:k_c, :]
+                amp_c = np.maximum(x0_c[k_c:, :], 0.0)
+                pred_w_c = phase_amp_to_w(np.stack([phase_c, amp_c], axis=1))
+                pred_w_c_n = normalize_total_power(pred_w_c, P_total=P_total)
+                st_c = compute_sinr_stats(H, pred_w_c_n, sigma2)
+                score = st_c["sinr_min"] if args.candidate_select_metric == "min_sinr" else st_c["sum_rate"]
+                cand_records.append({
+                    "candidate_idx": int(ci),
+                    "seed": int(cand_seed),
+                    "metric": str(args.candidate_select_metric),
+                    "score": float(score),
+                    "sinr_min_db": float(st_c["sinr_min_db"]),
+                    "sum_rate": float(st_c["sum_rate"]),
+                })
+                if score > best_score:
+                    best_score = float(score)
+                    best_seed = int(cand_seed)
+                    st_pred = st_c
+
+            full_eval_metrics.append({
+                "sample": f"split-{args.split}_full{pos:05d}_ds{ds_idx:05d}",
+                "index": int(ds_idx),
+                "sigma2": sigma2,
+                "num_candidates": int(max(1, args.num_candidates)),
+                "candidate_select_metric": str(args.candidate_select_metric),
+                "best_seed": int(best_seed),
+                "candidate_scores": cand_records,
+                "pred": {k: v for k, v in st_pred.items() if k != "sinr_user"},
+                "sinr_opt": {k: v for k, v in st_sinr.items() if k != "sinr_user"},
+                "mrt": {k: v for k, v in st_mrt.items() if k != "sinr_user"},
+                "gain_min_pred_over_mrt": float((st_pred["sinr_min"] + 1e-30) / (st_mrt["sinr_min"] + 1e-30)),
+                "pred_vs_mrt_min_db": float(st_pred["sinr_min_db"] - st_mrt["sinr_min_db"]),
+                "pred_vs_wsinr_min_db": float(st_pred["sinr_min_db"] - st_sinr["sinr_min_db"]),
+                "gap_min_pred_to_opt_db": float(st_pred["sinr_min_db"] - st_sinr["sinr_min_db"]),
+            })
+        log_info("[FULL] finished full-split metrics")
+    else:
+        full_eval_metrics = list(eval_metrics)
+
     with open(os.path.join(args.out_dir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump({
             "ckpt": args.ckpt,
@@ -625,27 +705,34 @@ def main():
             "save_steps": save_steps,
             "users_to_plot": users_to_plot,
             "saved": saved,
+            "full_split_metrics": bool(args.full_split_metrics),
         }, f, ensure_ascii=False, indent=2)
 
     with open(os.path.join(args.out_dir, "compare_metrics.json"), "w", encoding="utf-8") as f:
         json.dump({"checks": numeric_checks}, f, ensure_ascii=False, indent=2)
 
-    with open(os.path.join(args.out_dir, "eval_sinr_metrics.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(args.out_dir, "eval_sinr_metrics_samples.json"), "w", encoding="utf-8") as f:
         json.dump({"metrics": eval_metrics}, f, ensure_ascii=False, indent=2)
+
+    with open(os.path.join(args.out_dir, "eval_sinr_metrics_full.json"), "w", encoding="utf-8") as f:
+        json.dump({"metrics": full_eval_metrics}, f, ensure_ascii=False, indent=2)
+
+    with open(os.path.join(args.out_dir, "eval_sinr_metrics.json"), "w", encoding="utf-8") as f:
+        json.dump({"metrics": full_eval_metrics}, f, ensure_ascii=False, indent=2)
 
     with open(os.path.join(args.out_dir, "eval_phase_amp_metrics.json"), "w", encoding="utf-8") as f:
         json.dump({"metrics": phase_amp_metrics}, f, ensure_ascii=False, indent=2)
 
-    if len(eval_metrics) > 0:
+    if len(full_eval_metrics) > 0:
         import numpy as _np
-        pred_vs_mrt = _np.array([m["pred_vs_mrt_min_db"] for m in eval_metrics], dtype=float)
-        pred_vs_opt = _np.array([m["pred_vs_wsinr_min_db"] for m in eval_metrics], dtype=float)
-        pred_min = _np.array([m["pred"]["sinr_min_db"] for m in eval_metrics], dtype=float)
-        mrt_min = _np.array([m["mrt"]["sinr_min_db"] for m in eval_metrics], dtype=float)
-        opt_min = _np.array([m["sinr_opt"]["sinr_min_db"] for m in eval_metrics], dtype=float)
+        pred_vs_mrt = _np.array([m["pred_vs_mrt_min_db"] for m in full_eval_metrics], dtype=float)
+        pred_vs_opt = _np.array([m["pred_vs_wsinr_min_db"] for m in full_eval_metrics], dtype=float)
+        pred_min = _np.array([m["pred"]["sinr_min_db"] for m in full_eval_metrics], dtype=float)
+        mrt_min = _np.array([m["mrt"]["sinr_min_db"] for m in full_eval_metrics], dtype=float)
+        opt_min = _np.array([m["sinr_opt"]["sinr_min_db"] for m in full_eval_metrics], dtype=float)
 
         summary = {
-            "n_samples": int(len(eval_metrics)),
+            "n_samples": int(len(full_eval_metrics)),
             "pred_min_sinr_db": {
                 "mean": float(_np.mean(pred_min)),
                 "p50": float(_np.percentile(pred_min, 50)),
