@@ -127,10 +127,13 @@ def apply_ckpt_train_args(args, cli_args, ckpt):
         "context_layernorm", "use_attn_in_up", "timesteps", "beta_start", "beta_end",
     ]
 
+    # Parser defaults make it hard to tell whether a field was explicitly provided,
+    # so for must_match fields we always follow checkpoint training args.
     for k in must_match:
-        if getattr(cli_args, k, None) is None and k in train_args:
+        if k in train_args:
             setattr(args, k, train_args[k])
 
+    # Keep explicit eval-side cache overrides if user passed them, otherwise follow ckpt.
     if getattr(cli_args, "dataset_cache_root", None) is None and ("dataset_cache_root" in train_args):
         args.dataset_cache_root = train_args["dataset_cache_root"]
     if getattr(cli_args, "enable_dataset_cache", None) is None and ("enable_dataset_cache" in train_args):
