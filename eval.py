@@ -55,6 +55,8 @@ def parse_args():
     p.add_argument("--num_candidates", type=int, default=1, help="number of stochastic diffusion samples per group")
     p.add_argument("--candidate_select_metric", type=str, default="min_sinr", choices=["min_sinr", "sum_rate"], help="metric to select best candidate")
     p.add_argument("--full_split_metrics", action=argparse.BooleanOptionalAction, default=True, help="compute metrics over full split (train/val/test)")
+    p.add_argument("--num_shards", type=int, default=1, help="number of eval shards for multi-GPU parallel eval")
+    p.add_argument("--shard_id", type=int, default=0, help="current shard id in [0, num_shards)")
     p.add_argument("--out_dir", type=str, default=None)
     p.add_argument("--split_indices_path", type=str, default=None, help="path to split_indices.json from training run")
 
@@ -396,12 +398,27 @@ def main():
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     args = apply_ckpt_train_args(args, cli_args, ckpt)
 
+    # If launched by torchrun and user didn't set sharding args, auto shard by rank.
+    env_world = int(os.environ.get("WORLD_SIZE", "1"))
+    env_rank = int(os.environ.get("RANK", "0"))
+    if int(getattr(args, "num_shards", 1)) == 1 and env_world > 1:
+        args.num_shards = env_world
+        args.shard_id = env_rank
+
+    if args.num_shards < 1:
+        raise ValueError("num_shards must be >= 1")
+    if not (0 <= args.shard_id < args.num_shards):
+        raise ValueError(f"shard_id must be in [0, num_shards), got shard_id={args.shard_id}, num_shards={args.num_shards}")
+
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     if args.out_dir is None:
         ckpt_name = Path(args.ckpt).stem
-        args.out_dir = str(Path(args.output_folder) / "eval_outputs" / f"{ckpt_name}_{ts}")
+        base_out = f"{ckpt_name}_{ts}"
+        if int(args.num_shards) > 1:
+            base_out = f"{base_out}_shard{int(args.shard_id):02d}of{int(args.num_shards):02d}"
+        args.out_dir = str(Path(args.output_folder) / "eval_outputs" / base_out)
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
     setup_logging(os.path.join(args.out_dir, "eval.log"))
 
@@ -428,8 +445,14 @@ def main():
         split_idx = idx_map[args.split]
         log_info(f"[EVAL SPLIT] split file not found, fallback to seed split")
 
+    # shard split for multi-GPU parallel eval
+    full_split_idx = list(split_idx)
+    if int(args.num_shards) > 1:
+        split_idx = [idx for pos, idx in enumerate(full_split_idx) if (pos % int(args.num_shards)) == int(args.shard_id)]
+        log_info(f"[SHARD] shard_id={args.shard_id}/{args.num_shards}, assigned {len(split_idx)} of {len(full_split_idx)} samples")
+
     if len(split_idx) == 0:
-        raise ValueError(f"split={args.split} is empty (dataset size={len(dataset)}). Use --split train or increase dataset size/cache key match.")
+        raise ValueError(f"split={args.split} shard={args.shard_id}/{args.num_shards} is empty (full split size={len(full_split_idx)}).")
 
     if args.sample_indices:
         local_ids = parse_int_list(args.sample_indices)
@@ -442,7 +465,7 @@ def main():
         save_steps = list(range(args.num_inference_steps, -1, -100))
         if 0 not in save_steps:
             save_steps.append(0)
-    log_info(f"Eval split={args.split}, samples={local_ids}, users_req={users_to_plot_raw}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}")
+    log_info(f"Eval split={args.split}, shard={args.shard_id}/{args.num_shards}, samples={local_ids}, users_req={users_to_plot_raw}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}")
 
     first = dataset[split_idx[local_ids[0]]]
     target = first["target_w_phase_amp"]
@@ -714,6 +737,8 @@ def main():
             "users_to_plot": users_to_plot,
             "saved": saved,
             "full_split_metrics": bool(args.full_split_metrics),
+            "num_shards": int(args.num_shards),
+            "shard_id": int(args.shard_id),
         }, f, ensure_ascii=False, indent=2)
 
     with open(os.path.join(args.out_dir, "compare_metrics.json"), "w", encoding="utf-8") as f:
