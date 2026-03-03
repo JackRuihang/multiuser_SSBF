@@ -101,6 +101,7 @@ if __name__ == "__main__":
     print(f"[HOLD] selected GPUs: {picked}", flush=True)
 
     import multiprocessing as mp
+    mp.set_start_method("spawn", force=True)
     procs = []
     for g in picked:
         p = mp.Process(target=hold_gpu, args=(g, args.mem_ratio, args.mat_size), daemon=False)
