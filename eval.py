@@ -413,7 +413,13 @@ def main():
     if not (0 <= args.shard_id < args.num_shards):
         raise ValueError(f"shard_id must be in [0, num_shards), got shard_id={args.shard_id}, num_shards={args.num_shards}")
 
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    # torchrun multi-process: bind each rank to its own CUDA device
+    if torch.cuda.is_available() and str(args.device).startswith("cuda"):
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     if args.out_dir is None:
@@ -468,7 +474,7 @@ def main():
         save_steps = list(range(args.num_inference_steps, -1, -100))
         if 0 not in save_steps:
             save_steps.append(0)
-    log_info(f"Eval split={args.split}, shard={args.shard_id}/{args.num_shards}, samples={local_ids}, users_req={users_to_plot_raw}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}")
+    log_info(f"Eval split={args.split}, shard={args.shard_id}/{args.num_shards}, device={device}, samples={local_ids}, users_req={users_to_plot_raw}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}")
 
     first = dataset[split_idx[local_ids[0]]]
     target = first["target_w_phase_amp"]
