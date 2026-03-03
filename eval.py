@@ -516,6 +516,7 @@ def main():
 
         for ci in range(int(max(1, args.num_candidates))):
             cand_seed = base_seed + int(li) * 1000 + int(ci)
+            log_info(f"[CAND RUN] sample_local={li} cand={ci+1}/{int(max(1, args.num_candidates))} seed={cand_seed}")
             traces_c, _ = sample_with_trace(
                 ddpm=ddpm,
                 rsrp_prompt=prompt,
@@ -544,18 +545,29 @@ def main():
             if score > best_score:
                 best_score = float(score)
                 best_seed = int(cand_seed)
-                best_pred = (phase_c, amp_c, pred_w_c_n, st_c)
+                best_pred = (phase_c, amp_c, pred_w_c_n, st_c, traces_c)
 
-        pred_phase, pred_amp, pred_w_n, st_pred = best_pred
-        traces, _ = sample_with_trace(
-            ddpm=ddpm,
-            rsrp_prompt=prompt,
-            out_shape=(1, in_channels, m),
-            num_inference_steps=args.num_inference_steps,
-            save_steps=save_steps,
-            seed=best_seed,
-            device=str(device),
-        )
+        pred_phase, pred_amp, pred_w_n, st_pred, best_traces0 = best_pred
+        if int(max(1, args.num_candidates)) == 1:
+            traces, _ = sample_with_trace(
+                ddpm=ddpm,
+                rsrp_prompt=prompt,
+                out_shape=(1, in_channels, m),
+                num_inference_steps=args.num_inference_steps,
+                save_steps=save_steps,
+                seed=best_seed,
+                device=str(device),
+            ) if save_steps != [0] else (best_traces0, [0])
+        else:
+            traces, _ = sample_with_trace(
+                ddpm=ddpm,
+                rsrp_prompt=prompt,
+                out_shape=(1, in_channels, m),
+                num_inference_steps=args.num_inference_steps,
+                save_steps=save_steps,
+                seed=best_seed,
+                device=str(device),
+            )
 
         sample_name = f"split-{args.split}_local{li:03d}_ds{ds_idx:05d}"
         out_png = plot_timeline_for_sample(sample_name, traces, gt_w_n, w_mrt_n, H, users_to_plot, args, args.out_dir)
