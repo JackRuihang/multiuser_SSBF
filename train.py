@@ -263,6 +263,7 @@ def _output_run_key(args):
         "context_layernorm", "use_attn_in_up",
         "timesteps", "beta_start", "beta_end",
         "lr", "weight_decay", "batch_size", "seed",
+        "sinr_loss_weight", "sinr_objective", "sinr_softmin_tau",
     ]
     payload = {k: getattr(args, k, None) for k in keys}
     payload["target_repr"] = "fft_ri_v1"
