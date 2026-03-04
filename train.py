@@ -76,6 +76,9 @@ def parse_args():
     p.add_argument("--enable_output_keying", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--print_model_summary", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--show_tqdm", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--sinr_loss_weight", type=float, default=None)
+    p.add_argument("--sinr_objective", type=str, default=None, choices=["min_sinr", "sum_rate"])
+    p.add_argument("--sinr_softmin_tau", type=float, default=None)
     return p.parse_args()
 
 
@@ -126,9 +129,10 @@ def merge_cfg(args):
         "res_blocks_per_level": 2, "attn_levels": "all", "context_layernorm": True, "use_attn_in_up": True,
         "timesteps": 1000, "beta_start": 1e-4, "beta_end": 2e-2,
         "epochs": 100, "lr": 1e-4, "weight_decay": 1e-4, "grad_clip": 1.0,
-        "amp": True, "seed": 42, "save_every": 5, "dist_url": "env://",
+        "amp": True, "seed": 42, "save_every": 50, "dist_url": "env://",
         "enable_dataset_cache": True, "dataset_cache_root": None, "enable_output_keying": True,
         "print_model_summary": False, "show_tqdm": True,
+        "sinr_loss_weight": 0.0, "sinr_objective": "sum_rate", "sinr_softmin_tau": 0.2,
     }
     for k, v in defaults.items():
         if getattr(args, k, None) is None:
@@ -139,13 +143,14 @@ def merge_cfg(args):
 
 
 class CachedBeamformingDataset(torch.utils.data.Dataset):
-    def __init__(self, power, phase, amp, t_star, sigma2, user_idx):
+    def __init__(self, power, phase, amp, t_star, sigma2, user_idx, H_group=None):
         self.power = torch.as_tensor(power, dtype=torch.float32)
         self.phase = torch.as_tensor(phase, dtype=torch.float32)
         self.amp = torch.as_tensor(amp, dtype=torch.float32)
         self.t_star = torch.as_tensor(t_star, dtype=torch.float32)
         self.sigma2 = torch.as_tensor(sigma2, dtype=torch.float32)
         self.user_idx = torch.as_tensor(user_idx, dtype=torch.int64)
+        self.H_group = None if H_group is None else torch.as_tensor(H_group)
 
     def __len__(self):
         return self.power.shape[0]
@@ -158,6 +163,7 @@ class CachedBeamformingDataset(torch.utils.data.Dataset):
             "target_t_star": self.t_star[idx],
             "sigma2": self.sigma2[idx],
             "user_idx": self.user_idx[idx],
+            "H_group": (self.H_group[idx] if self.H_group is not None else None),
         }
 
 
@@ -212,7 +218,7 @@ def build_or_load_dataset(args, rank):
             run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=rank)
         elif getattr(args, "debug", False) and (rank == 0):
             log_info("[CACHE DEBUG] cache missing H_group/W_group, skip debug analyses.")
-        return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"])
+        return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
 
     if args.enable_dataset_cache and cache_pt.exists():
         obj = torch.load(cache_pt, map_location="cpu", weights_only=False)
@@ -222,7 +228,7 @@ def build_or_load_dataset(args, rank):
             run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=rank)
         elif getattr(args, "debug", False) and (rank == 0):
             log_info("[CACHE DEBUG] cache missing H_group/W_group, skip debug analyses.")
-        return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"])
+        return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
 
     ds = BeamformingDataset(scenario=args.scenario, args=args, global_rank=rank)
     if args.enable_dataset_cache and rank == 0:
@@ -241,7 +247,7 @@ def build_or_load_dataset(args, rank):
         with open(cache_pt.parent / "meta.json", "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         log_info(f"[CACHE] saved dataset to {cache_pt}")
-    return CachedBeamformingDataset(ds.power_measurements, ds.w_phase, ds.w_amplitude, ds.t_star, ds.sigma2, ds.user_idx)
+    return CachedBeamformingDataset(ds.power_measurements, ds.w_phase, ds.w_amplitude, ds.t_star, ds.sigma2, ds.user_idx, H_group=ds.H_group)
 
 
 def _output_run_key(args):
@@ -276,6 +282,45 @@ def batch_to_model_tensors(batch, device):
         raise ValueError(f"target_w_phase_amp third dim must be 2, got {two}")
     x0 = y.permute(0, 2, 1, 3).reshape(b, 2 * k, m)
     return x0, prompt
+
+
+def _x0_to_w_complex(x0: torch.Tensor, total_power: float) -> torch.Tensor:
+    b, c, m = x0.shape
+    k = c // 2
+    phase = x0[:, :k, :]
+    amp = torch.relu(x0[:, k:, :])
+    w = amp.to(torch.complex64) * torch.exp(1j * phase.to(torch.complex64))
+    p = torch.sum(torch.abs(w) ** 2, dim=(1, 2), keepdim=True)
+    scale = torch.sqrt(torch.clamp(torch.as_tensor(total_power, device=x0.device, dtype=p.dtype), min=1e-12) / torch.clamp(p, min=1e-12))
+    return w * scale
+
+
+def _sinr_from_hw(H: torch.Tensor, W: torch.Tensor, sigma2: torch.Tensor) -> torch.Tensor:
+    # H, W: (B,K,M) complex; return SINR per user: (B,K)
+    if H.dtype not in (torch.complex64, torch.complex128):
+        H = H.to(torch.complex64)
+    G = torch.einsum('bkm,bjm->bkj', torch.conj(H), W)  # user k vs beam j
+    P = torch.abs(G) ** 2
+    sig = torch.diagonal(P, dim1=1, dim2=2)
+    interf = torch.sum(P, dim=2) - sig
+    if sigma2.ndim == 1:
+        sigma2 = sigma2[:, None]
+    return sig / torch.clamp(interf + sigma2, min=1e-12)
+
+
+def _sinr_aux_loss(x_t: torch.Tensor, t: torch.Tensor, eps_pred: torch.Tensor, H_group: torch.Tensor, sigma2: torch.Tensor, ddpm_model, args) -> torch.Tensor:
+    alpha_bar_t = ddpm_model.alpha_bar[t].to(device=x_t.device, dtype=x_t.dtype)[:, None, None]
+    x0_pred = (x_t - torch.sqrt(torch.clamp(1 - alpha_bar_t, min=1e-12)) * eps_pred) / torch.sqrt(torch.clamp(alpha_bar_t, min=1e-12))
+    w_pred = _x0_to_w_complex(x0_pred, total_power=float(args.bs_total_power))
+    sinr = _sinr_from_hw(H_group.to(x_t.device), w_pred, sigma2.to(x_t.device))
+    if args.sinr_objective == 'min_sinr':
+        tau = float(args.sinr_softmin_tau)
+        util = torch.log1p(torch.clamp(sinr, min=0.0))
+        soft_min = -tau * torch.logsumexp(-util / max(tau, 1e-6), dim=1)
+        return -soft_min.mean()
+    # default sum-rate
+    sum_rate = torch.sum(torch.log2(1.0 + torch.clamp(sinr, min=0.0)), dim=1)
+    return -sum_rate.mean()
 
 
 def save_ckpt(path, ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=None, best_epoch=None):
@@ -316,6 +361,7 @@ def main():
         log_info(f"RUN START AT {now}")
         log_info("=" * 80)
         log_info(json.dumps(vars(args), indent=2, ensure_ascii=False))
+        log_info(f"[LOSS CFG] sinr_loss_weight={args.sinr_loss_weight}, sinr_objective={args.sinr_objective}, sinr_softmin_tau={args.sinr_softmin_tau}")
 
     seed = args.seed + rank
     random.seed(seed)
@@ -440,8 +486,20 @@ def main():
                 assert x0.shape[1] == in_channels and x0.shape[2] == m
 
             optimizer.zero_grad(set_to_none=True)
+            model_ref = ddpm.module if isinstance(ddpm, DDP) else ddpm
             with torch.amp.autocast("cuda", enabled=(args.amp and device.type == "cuda")):
-                loss = ddpm.module.training_loss(x0, prompt) if isinstance(ddpm, DDP) else ddpm.training_loss(x0, prompt)
+                bsz = x0.shape[0]
+                t = torch.randint(0, model_ref.timesteps, (bsz,), device=device)
+                eps = torch.randn_like(x0)
+                x_t = model_ref.q_sample(x0, t, eps)
+                eps_pred = model_ref.eps_model(x_t, t, prompt)
+                loss_eps = torch.nn.functional.mse_loss(eps_pred, eps)
+                loss_sinr = torch.zeros((), device=device, dtype=loss_eps.dtype)
+                if float(args.sinr_loss_weight) > 0.0:
+                    if batch.get("H_group", None) is None:
+                        raise RuntimeError("sinr_loss_weight>0 requires H_group in dataset/cache. Rebuild cache with H_group.")
+                    loss_sinr = _sinr_aux_loss(x_t, t, eps_pred, batch["H_group"], batch["sigma2"], model_ref, args)
+                loss = loss_eps + float(args.sinr_loss_weight) * loss_sinr
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -468,7 +526,19 @@ def main():
                 val_iter = tqdm(val_loader, desc=f"Epoch {epoch:03d} [val]", leave=False)
             for batch in val_iter:
                 x0, prompt = batch_to_model_tensors(batch, device)
-                vloss = ddpm.module.training_loss(x0, prompt) if isinstance(ddpm, DDP) else ddpm.training_loss(x0, prompt)
+                model_ref = ddpm.module if isinstance(ddpm, DDP) else ddpm
+                bsz = x0.shape[0]
+                t = torch.randint(0, model_ref.timesteps, (bsz,), device=device)
+                eps = torch.randn_like(x0)
+                x_t = model_ref.q_sample(x0, t, eps)
+                eps_pred = model_ref.eps_model(x_t, t, prompt)
+                loss_eps = torch.nn.functional.mse_loss(eps_pred, eps)
+                loss_sinr = torch.zeros((), device=device, dtype=loss_eps.dtype)
+                if float(args.sinr_loss_weight) > 0.0:
+                    if batch.get("H_group", None) is None:
+                        raise RuntimeError("sinr_loss_weight>0 requires H_group in dataset/cache. Rebuild cache with H_group.")
+                    loss_sinr = _sinr_aux_loss(x_t, t, eps_pred, batch["H_group"], batch["sigma2"], model_ref, args)
+                vloss = loss_eps + float(args.sinr_loss_weight) * loss_sinr
                 v_running += float(vloss.item())
                 v_count += 1
 
