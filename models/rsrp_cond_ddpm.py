@@ -696,6 +696,63 @@ class DDPMSampler:
         return noisy_samples
 
 
+
+
+class DDIMSampler:
+    def __init__(self, generator: torch.Generator, num_training_steps=1000, beta_start=1e-4, beta_end=2e-2, eta: float = 0.0):
+        self.betas = torch.linspace(beta_start, beta_end, num_training_steps, dtype=torch.float32)
+        self.alphas = 1.0 - self.betas
+        self.alpha_cumprod = torch.cumprod(self.alphas, dim=0)
+        self.one = torch.tensor(1.0, dtype=torch.float32)
+        self.generator = generator
+        self.num_training_steps = num_training_steps
+        self.eta = float(eta)
+        self.timesteps = torch.from_numpy(np.arange(0, num_training_steps)[::-1].copy())
+
+    def set_inference_steps(self, num_inference_steps=50):
+        if not (1 <= int(num_inference_steps) <= int(self.num_training_steps)):
+            raise ValueError(f"num_inference_steps must be in [1, {self.num_training_steps}], got {num_inference_steps}")
+        self.num_inference_steps = num_inference_steps
+        step_ratio = self.num_training_steps // self.num_inference_steps
+        timesteps = (np.arange(0, num_inference_steps) * step_ratio).round()[::-1].copy().astype(np.int64)
+        self.timesteps = torch.from_numpy(timesteps)
+
+    def _get_previous_timestep(self, timestep: int) -> int:
+        t = int(timestep)
+        ts = self.timesteps.cpu().numpy().tolist()
+        try:
+            idx = ts.index(t)
+        except ValueError:
+            idx = int(np.argmin(np.abs(np.asarray(ts) - t)))
+        if idx == len(ts) - 1:
+            return -1
+        return int(ts[idx + 1])
+
+    def step(self, timestep: int, latents: torch.Tensor, model_output: torch.Tensor) -> torch.Tensor:
+        prev_t = self._get_previous_timestep(timestep)
+
+        alpha_cumprod = self.alpha_cumprod.to(device=latents.device, dtype=latents.dtype)
+        one = self.one.to(device=latents.device, dtype=latents.dtype)
+
+        alpha_t = alpha_cumprod[timestep]
+        alpha_prev = alpha_cumprod[prev_t] if prev_t >= 0 else one
+
+        sqrt_alpha_t = torch.sqrt(alpha_t)
+        sqrt_one_minus_alpha_t = torch.sqrt(1 - alpha_t)
+
+        pred_x0 = (latents - sqrt_one_minus_alpha_t * model_output) / torch.clamp(sqrt_alpha_t, min=1e-12)
+
+        sigma_t = self.eta * torch.sqrt(
+            torch.clamp((1 - alpha_prev) / torch.clamp(1 - alpha_t, min=1e-12) * (1 - alpha_t / torch.clamp(alpha_prev, min=1e-12)), min=0.0)
+        )
+        dir_coeff = torch.sqrt(torch.clamp(1 - alpha_prev - sigma_t ** 2, min=0.0))
+        pred_prev = torch.sqrt(alpha_prev) * pred_x0 + dir_coeff * model_output
+
+        if prev_t >= 0 and float(self.eta) > 0.0:
+            noise = torch.randn(model_output.shape, generator=self.generator, device=model_output.device, dtype=model_output.dtype)
+            pred_prev = pred_prev + sigma_t * noise
+        return pred_prev
+
 class RSRPConditionalDDPM(nn.Module):
     def __init__(self, eps_model: nn.Module, timesteps: int = 1000, beta_start: float = 1e-4, beta_end: float = 2e-2):
         super().__init__()
@@ -724,7 +781,7 @@ class RSRPConditionalDDPM(nn.Module):
         return F.mse_loss(eps_pred, eps)
 
     @torch.no_grad()
-    def sample(self, rsrp_prompt: torch.Tensor, out_shape: tuple, num_inference_steps: int = 50, seed: int = 42, device: str = "cuda") -> torch.Tensor:
+    def sample(self, rsrp_prompt: torch.Tensor, out_shape: tuple, num_inference_steps: int = 50, seed: int = 42, device: str = "cuda", sampler_type: str = "ddpm", ddim_eta: float = 0.0) -> torch.Tensor:
         device = torch.device(device)
         generator = torch.Generator(device=device)
         generator.manual_seed(seed)
@@ -734,8 +791,12 @@ class RSRPConditionalDDPM(nn.Module):
         target_dtype = model_param.dtype if model_param is not None else rsrp_prompt.dtype
         rsrp_prompt = rsrp_prompt.to(device=device, dtype=target_dtype)
 
-        sampler = DDPMSampler(generator=generator, num_training_steps=self.timesteps,
-                              beta_start=float(self.beta[0].item()), beta_end=float(self.beta[-1].item()))
+        if str(sampler_type).lower() == "ddim":
+            sampler = DDIMSampler(generator=generator, num_training_steps=self.timesteps,
+                                  beta_start=float(self.beta[0].item()), beta_end=float(self.beta[-1].item()), eta=float(ddim_eta))
+        else:
+            sampler = DDPMSampler(generator=generator, num_training_steps=self.timesteps,
+                                  beta_start=float(self.beta[0].item()), beta_end=float(self.beta[-1].item()))
         sampler.set_inference_steps(num_inference_steps)
 
         x = torch.randn(out_shape, generator=generator, device=device, dtype=target_dtype)

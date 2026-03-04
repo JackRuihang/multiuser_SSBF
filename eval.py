@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 from config.config import Config
 from config.logging_config import setup_logging, log_info
 from dataset.dataset import BeamformingDataset, run_debug_analyses
-from models.rsrp_cond_ddpm import RSRPConditionalUNet1D, RSRPConditionalDDPM, DDPMSampler
+from models.rsrp_cond_ddpm import RSRPConditionalUNet1D, RSRPConditionalDDPM, DDPMSampler, DDIMSampler
 
 
 class CachedBeamformingDataset(torch.utils.data.Dataset):
@@ -49,6 +49,8 @@ def parse_args():
     p.add_argument("--num_groups", type=int, default=None, help="optional dataset generation override; keep None to match training cache key")
     p.add_argument("--users_to_plot", type=str, default="0,1,2,3")
     p.add_argument("--num_inference_steps", type=int, default=1000)
+    p.add_argument("--sampler", type=str, default="ddpm", choices=["ddpm", "ddim"], help="sampling solver")
+    p.add_argument("--ddim_eta", type=float, default=0.0, help="DDIM eta (0=deterministic)")
     p.add_argument("--save_steps", type=str, default="", help="comma steps; empty => every 100 steps")
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--device", type=str, default="cuda")
@@ -247,7 +249,7 @@ def parse_int_list(s):
     return [int(x.strip()) for x in str(s).split(",") if x.strip()]
 
 
-def sample_with_trace(ddpm, rsrp_prompt, out_shape, num_inference_steps, save_steps, seed, device):
+def sample_with_trace(ddpm, rsrp_prompt, out_shape, num_inference_steps, save_steps, seed, device, sampler_type="ddpm", ddim_eta=0.0):
     device = torch.device(device)
     generator = torch.Generator(device=device)
     generator.manual_seed(seed)
@@ -258,8 +260,12 @@ def sample_with_trace(ddpm, rsrp_prompt, out_shape, num_inference_steps, save_st
     rsrp_prompt = rsrp_prompt.to(device=device, dtype=dtype)
     x = torch.randn(out_shape, generator=generator, device=device, dtype=dtype)
 
-    sampler = DDPMSampler(generator=generator, num_training_steps=ddpm.timesteps,
-                          beta_start=float(ddpm.beta[0].item()), beta_end=float(ddpm.beta[-1].item()))
+    if str(sampler_type).lower() == "ddim":
+        sampler = DDIMSampler(generator=generator, num_training_steps=ddpm.timesteps,
+                              beta_start=float(ddpm.beta[0].item()), beta_end=float(ddpm.beta[-1].item()), eta=float(ddim_eta))
+    else:
+        sampler = DDPMSampler(generator=generator, num_training_steps=ddpm.timesteps,
+                              beta_start=float(ddpm.beta[0].item()), beta_end=float(ddpm.beta[-1].item()))
     sampler.set_inference_steps(num_inference_steps)
 
     available = [int(t.item()) for t in sampler.timesteps]
@@ -474,7 +480,7 @@ def main():
         save_steps = list(range(args.num_inference_steps, -1, -100))
         if 0 not in save_steps:
             save_steps.append(0)
-    log_info(f"Eval split={args.split}, shard={args.shard_id}/{args.num_shards}, device={device}, samples={local_ids}, users_req={users_to_plot_raw}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}")
+    log_info(f"Eval split={args.split}, shard={args.shard_id}/{args.num_shards}, device={device}, samples={local_ids}, users_req={users_to_plot_raw}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}, sampler={args.sampler}, ddim_eta={args.ddim_eta}")
 
     first = dataset[split_idx[local_ids[0]]]
     target = first["target_w_phase_amp"]
@@ -566,6 +572,8 @@ def main():
                 save_steps=[0],
                 seed=cand_seed,
                 device=str(device),
+                sampler_type=args.sampler,
+                ddim_eta=args.ddim_eta,
             )
             x0_c = traces_c[0][0]  # (2K, M)
             k_c = x0_c.shape[0] // 2
@@ -598,6 +606,8 @@ def main():
                 save_steps=save_steps,
                 seed=best_seed,
                 device=str(device),
+                sampler_type=args.sampler,
+                ddim_eta=args.ddim_eta,
             ) if save_steps != [0] else (best_traces0, [0])
         else:
             traces, _ = sample_with_trace(
@@ -608,6 +618,8 @@ def main():
                 save_steps=save_steps,
                 seed=best_seed,
                 device=str(device),
+                sampler_type=args.sampler,
+                ddim_eta=args.ddim_eta,
             )
 
         sample_name = f"split-{args.split}_local{li:03d}_ds{ds_idx:05d}"
@@ -695,6 +707,8 @@ def main():
                     save_steps=[0],
                     seed=cand_seed,
                     device=str(device),
+                    sampler_type=args.sampler,
+                    ddim_eta=args.ddim_eta,
                 )
                 x0_c = traces_c[0][0]
                 k_c = x0_c.shape[0] // 2
@@ -748,6 +762,8 @@ def main():
             "full_split_metrics": bool(args.full_split_metrics),
             "num_shards": int(args.num_shards),
             "shard_id": int(args.shard_id),
+            "sampler": str(args.sampler),
+            "ddim_eta": float(args.ddim_eta),
         }, f, ensure_ascii=False, indent=2)
 
     with open(os.path.join(args.out_dir, "compare_metrics.json"), "w", encoding="utf-8") as f:
