@@ -14,16 +14,16 @@ class Config:
         self.scenario = "boston5g_28"
         self.channel_threshold = 1e-8
         self.DFT_codebook_size = 64
-        self.DFT_select_codebook_size = 8
+        self.DFT_select_codebook_size = 32
         self.target_snr = 20
         self.bs_total_power = 1.0
-        self.num_groups = 16
-        self.users_per_group = 4
+        self.num_groups = 10240
+        self.users_per_group = 1
 
         # train split / loader
         self.train_ratio = 0.8
         self.val_ratio = 0.1
-        self.batch_size = 8
+        self.batch_size = 64
         self.num_workers = 4
         self.pin_memory = True
 
@@ -33,7 +33,7 @@ class Config:
         self.time_dim = 256
         self.context_dim = 256
         self.n_prompt_tokens = 8
-        self.attn_depth = 1
+        self.attn_depth = 2
         self.heads = 8
         self.dim_head = 32
         self.dropout = 0.0
@@ -48,18 +48,25 @@ class Config:
         self.beta_end = 2e-2
 
         # optimization
-        self.epochs = 20
+        self.epochs = 600
         self.lr = 1e-4
         self.weight_decay = 1e-4
         self.grad_clip = 1.0
         self.amp = True
-        self.save_every = 5
+        self.save_every = 50
         self.resume = None
+
+        # auxiliary SINR-aligned training loss
+        self.sinr_loss_weight = 0.0
+        self.sinr_objective = "sum_rate"   # "sum_rate" or "min_sinr"
+        self.sinr_softmin_tau = 0.2
 
         # runtime / distributed
         self.seed = 42
         self.debug = False
         self.dist_url = "env://"
+        self.print_model_summary = False
+        self.show_tqdm = True
 
         # optional log path override
         self.log_file_path = None
@@ -67,3 +74,4 @@ class Config:
         # dataset cache
         self.enable_dataset_cache = True
         self.dataset_cache_root = "/home/ruihang/dataset/DeepMIMO/dataset_cache/"
+        self.dataset_build_workers = 4
