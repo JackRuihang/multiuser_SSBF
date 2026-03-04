@@ -16,10 +16,10 @@ from models.rsrp_cond_ddpm import RSRPConditionalUNet1D, RSRPConditionalDDPM, DD
 
 
 class CachedBeamformingDataset(torch.utils.data.Dataset):
-    def __init__(self, power, phase, amp, t_star, sigma2, user_idx, H_group=None):
+    def __init__(self, power, fft_real, fft_imag, t_star, sigma2, user_idx, H_group=None):
         self.power = torch.as_tensor(power, dtype=torch.float32)
-        self.phase = torch.as_tensor(phase, dtype=torch.float32)
-        self.amp = torch.as_tensor(amp, dtype=torch.float32)
+        self.fft_real = torch.as_tensor(fft_real, dtype=torch.float32)
+        self.fft_imag = torch.as_tensor(fft_imag, dtype=torch.float32)
         self.t_star = torch.as_tensor(t_star, dtype=torch.float32)
         self.sigma2 = torch.as_tensor(sigma2, dtype=torch.float32)
         self.user_idx = torch.as_tensor(user_idx, dtype=torch.int64)
@@ -29,10 +29,10 @@ class CachedBeamformingDataset(torch.utils.data.Dataset):
         return self.power.shape[0]
 
     def __getitem__(self, idx):
-        y = torch.stack([self.phase[idx], self.amp[idx]], dim=1)  # (K,2,M)
+        y = torch.stack([self.fft_real[idx], self.fft_imag[idx]], dim=1)  # (K,2,M)
         return {
             "input_power": self.power[idx],
-            "target_w_phase_amp": y,
+            "target_w_fft_ri": y,
             "target_t_star": self.t_star[idx],
             "sigma2": self.sigma2[idx],
             "user_idx": self.user_idx[idx],
@@ -88,6 +88,8 @@ def _dataset_cache_key(args):
         "bs_antenna_num", "bs_antenna_spacing", "ue_antenna_num", "ofdm_selected_subcarriers",
     ]
     payload = {k: getattr(args, k, None) for k in keys}
+    payload["target_repr"] = "fft_ri_v1"
+    payload["soc_sigma2_mode"] = "interference_only"
     raw = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12], payload
 
@@ -104,11 +106,11 @@ def build_or_load_dataset(args):
             run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=0)
         elif getattr(args, "debug", False):
             log_info("[EVAL DEBUG] cache missing H_group/W_group, skip debug analyses.")
-        return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
+        return CachedBeamformingDataset(obj["power_measurements"], obj["w_fft_real"], obj["w_fft_imag"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
 
     log_info("[EVAL CACHE] miss -> build BeamformingDataset")
     ds = BeamformingDataset(scenario=args.scenario, args=args, global_rank=0)
-    return CachedBeamformingDataset(ds.power_measurements, ds.w_phase, ds.w_amplitude, ds.t_star, ds.sigma2, ds.user_idx, H_group=ds.H_group)
+    return CachedBeamformingDataset(ds.power_measurements, ds.w_fft_real, ds.w_fft_imag, ds.t_star, ds.sigma2, ds.user_idx, H_group=ds.H_group)
 
 
 
@@ -153,7 +155,7 @@ def split_indices(n, train_ratio, val_ratio, seed):
     }
 
 
-def phase_amp_to_w(phase_amp):
+def fft_ri_to_w(phase_amp):
     # phase_amp: (K,2,M)
     phase = phase_amp[:, 0, :]
     amp = phase_amp[:, 1, :]
@@ -285,35 +287,35 @@ def sample_with_trace(ddpm, rsrp_prompt, out_shape, num_inference_steps, save_st
     return traces, keep
 
 
-def plot_phase_amp_diff_for_sample(sample_name, pred_phase, pred_amp, gt_phase, gt_amp, save_dir):
+def plot_fft_ri_diff_for_sample(sample_name, pred_r, pred_i, gt_r, gt_i, save_dir):
     """Visualize predicted vs GT phase/amp and absolute errors."""
     fig, axes = plt.subplots(2, 3, figsize=(14, 7))
 
     im00 = axes[0, 0].imshow(gt_phase, aspect='auto', cmap='twilight', vmin=-np.pi, vmax=np.pi)
-    axes[0, 0].set_title('GT phase')
+    axes[0, 0].set_title('GT FFT real')
     fig.colorbar(im00, ax=axes[0, 0], fraction=0.046, pad=0.04)
 
     im01 = axes[0, 1].imshow(pred_phase, aspect='auto', cmap='twilight', vmin=-np.pi, vmax=np.pi)
-    axes[0, 1].set_title('Pred phase')
+    axes[0, 1].set_title('Pred FFT real')
     fig.colorbar(im01, ax=axes[0, 1], fraction=0.046, pad=0.04)
 
-    phase_abs = np.abs(np.angle(np.exp(1j * (pred_phase - gt_phase))))
+    phase_abs = np.abs(pred_r - gt_r)
     im02 = axes[0, 2].imshow(phase_abs, aspect='auto', cmap='magma')
-    axes[0, 2].set_title('|phase error| (wrapped)')
+    axes[0, 2].set_title('|real error|')
     fig.colorbar(im02, ax=axes[0, 2], fraction=0.046, pad=0.04)
 
-    amp_max = max(float(np.max(gt_amp)), float(np.max(pred_amp)), 1e-12)
-    im10 = axes[1, 0].imshow(gt_amp, aspect='auto', cmap='viridis', vmin=0.0, vmax=amp_max)
-    axes[1, 0].set_title('GT amp')
+    amp_max = max(float(np.max(gt_i)), float(np.max(pred_i)), 1e-12)
+    im10 = axes[1, 0].imshow(gt_i, aspect='auto', cmap='viridis', vmin=-amp_max, vmax=amp_max)
+    axes[1, 0].set_title('GT FFT imag')
     fig.colorbar(im10, ax=axes[1, 0], fraction=0.046, pad=0.04)
 
-    im11 = axes[1, 1].imshow(pred_amp, aspect='auto', cmap='viridis', vmin=0.0, vmax=amp_max)
-    axes[1, 1].set_title('Pred amp')
+    im11 = axes[1, 1].imshow(pred_i, aspect='auto', cmap='viridis', vmin=-amp_max, vmax=amp_max)
+    axes[1, 1].set_title('Pred FFT imag')
     fig.colorbar(im11, ax=axes[1, 1], fraction=0.046, pad=0.04)
 
-    amp_abs = np.abs(pred_amp - gt_amp)
+    amp_abs = np.abs(pred_i - gt_i)
     im12 = axes[1, 2].imshow(amp_abs, aspect='auto', cmap='magma')
-    axes[1, 2].set_title('|amp error|')
+    axes[1, 2].set_title('|imag error|')
     fig.colorbar(im12, ax=axes[1, 2], fraction=0.046, pad=0.04)
 
     for r in range(2):
@@ -323,7 +325,7 @@ def plot_phase_amp_diff_for_sample(sample_name, pred_phase, pred_amp, gt_phase, 
 
     fig.suptitle(sample_name)
     fig.tight_layout()
-    out_path = os.path.join(save_dir, f"{sample_name}_phase_amp_diff.png")
+    out_path = os.path.join(save_dir, f"{sample_name}_fft_ri_diff.png")
     fig.savefig(out_path, dpi=170, bbox_inches='tight')
     plt.close(fig)
     return out_path
@@ -351,8 +353,8 @@ def plot_timeline_for_sample(sample_name, pred_traces, gt_w, w_mrt, H, users_to_
             x_t = pred_traces[t][0]  # (2K,M)
             k = x_t.shape[0] // 2
             phase = x_t[:k, :]
-            amp = np.maximum(x_t[k:, :], 0.0)
-            w_t = phase_amp_to_w(np.stack([phase, amp], axis=1))
+            amp = x_t[k:, :]
+            w_t = fft_ri_to_w(np.stack([phase, amp], axis=1))
             _, bp_db = beam_pattern_db_nonconvex_style(w_t[u], d_lambda=d_lambda, theta_deg=theta_deg, db_floor=db_floor)
             ax.plot(theta_rad, bp_db, linewidth=1.6, color="tab:blue")
             ax.set_title(f"t={t}")
@@ -483,7 +485,7 @@ def main():
     log_info(f"Eval split={args.split}, shard={args.shard_id}/{args.num_shards}, device={device}, samples={local_ids}, users_req={users_to_plot_raw}, save_steps={save_steps}, num_candidates={args.num_candidates}, select_metric={args.candidate_select_metric}, sampler={args.sampler}, ddim_eta={args.ddim_eta}")
 
     first = dataset[split_idx[local_ids[0]]]
-    target = first["target_w_phase_amp"]
+    target = first["target_w_fft_ri"]
     in_power = first["input_power"]
     k, _, m = target.shape
     in_channels = 2 * k
@@ -536,15 +538,15 @@ def main():
         ds_idx = split_idx[li]
         batch = dataset[ds_idx]
         prompt = batch["input_power"].unsqueeze(0).to(device)
-        gt_phase_amp = batch["target_w_phase_amp"].cpu().numpy()
-        gt_w = phase_amp_to_w(gt_phase_amp)
+        gt_fft_ri = batch["target_w_fft_ri"].cpu().numpy()
+        gt_w = fft_ri_to_w(gt_fft_ri)
         H = (batch["H_group"].cpu().numpy() if batch["H_group"] is not None else None)
         if H is None:
             raise RuntimeError("H_group is required for eval super figure (W_mrt/coupling). Please rebuild cache with H_group.")
         w_mrt = make_mrt_equal_power_from_H(H, float(args.bs_total_power))
 
-        gt_phase = gt_phase_amp[:, 0, :]
-        gt_amp = gt_phase_amp[:, 1, :]
+        gt_phase = gt_fft_ri[:, 0, :]
+        gt_amp = gt_fft_ri[:, 1, :]
 
         # power normalization for fair comparison
         P_total = float(getattr(args, "bs_total_power", 1.0))
@@ -578,8 +580,8 @@ def main():
             x0_c = traces_c[0][0]  # (2K, M)
             k_c = x0_c.shape[0] // 2
             phase_c = x0_c[:k_c, :]
-            amp_c = np.maximum(x0_c[k_c:, :], 0.0)
-            pred_w_c = phase_amp_to_w(np.stack([phase_c, amp_c], axis=1))
+            amp_c = x0_c[k_c:, :]
+            pred_w_c = fft_ri_to_w(np.stack([phase_c, amp_c], axis=1))
             pred_w_c_n = normalize_total_power(pred_w_c, P_total=P_total)
             st_c = compute_sinr_stats(H, pred_w_c_n, sigma2)
             score = st_c["sinr_min"] if args.candidate_select_metric == "min_sinr" else st_c["sum_rate"]
@@ -624,8 +626,8 @@ def main():
 
         sample_name = f"split-{args.split}_local{li:03d}_ds{ds_idx:05d}"
         out_png = plot_timeline_for_sample(sample_name, traces, gt_w_n, w_mrt_n, H, users_to_plot, args, args.out_dir)
-        diff_png = plot_phase_amp_diff_for_sample(sample_name, pred_phase, pred_amp, gt_phase, gt_amp, args.out_dir)
-        saved.append({"sample": sample_name, "index": int(ds_idx), "image": out_png, "phase_amp_diff_image": diff_png, "best_seed": int(best_seed), "num_candidates": int(max(1, args.num_candidates))})
+        diff_png = plot_fft_ri_diff_for_sample(sample_name, pred_phase, pred_amp, gt_phase, gt_amp, args.out_dir)
+        saved.append({"sample": sample_name, "index": int(ds_idx), "image": out_png, "fft_ri_diff_image": diff_png, "best_seed": int(best_seed), "num_candidates": int(max(1, args.num_candidates))})
 
         mrec = {
             "sample": sample_name,
@@ -679,8 +681,8 @@ def main():
                 log_info(f"[FULL] progress {pos+1}/{len(split_idx)}")
             batch = dataset[ds_idx]
             prompt = batch["input_power"].unsqueeze(0).to(device)
-            gt_phase_amp = batch["target_w_phase_amp"].cpu().numpy()
-            gt_w = phase_amp_to_w(gt_phase_amp)
+            gt_fft_ri = batch["target_w_fft_ri"].cpu().numpy()
+            gt_w = fft_ri_to_w(gt_fft_ri)
             H = (batch["H_group"].cpu().numpy() if batch["H_group"] is not None else None)
             if H is None:
                 raise RuntimeError("H_group is required for full-split metrics. Please rebuild cache with H_group.")
@@ -713,8 +715,8 @@ def main():
                 x0_c = traces_c[0][0]
                 k_c = x0_c.shape[0] // 2
                 phase_c = x0_c[:k_c, :]
-                amp_c = np.maximum(x0_c[k_c:, :], 0.0)
-                pred_w_c = phase_amp_to_w(np.stack([phase_c, amp_c], axis=1))
+                amp_c = x0_c[k_c:, :]
+                pred_w_c = fft_ri_to_w(np.stack([phase_c, amp_c], axis=1))
                 pred_w_c_n = normalize_total_power(pred_w_c, P_total=P_total)
                 st_c = compute_sinr_stats(H, pred_w_c_n, sigma2)
                 score = st_c["sinr_min"] if args.candidate_select_metric == "min_sinr" else st_c["sum_rate"]
@@ -778,7 +780,7 @@ def main():
     with open(os.path.join(args.out_dir, "eval_sinr_metrics.json"), "w", encoding="utf-8") as f:
         json.dump({"metrics": full_eval_metrics}, f, ensure_ascii=False, indent=2)
 
-    with open(os.path.join(args.out_dir, "eval_phase_amp_metrics.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(args.out_dir, "eval_fft_ri_metrics.json"), "w", encoding="utf-8") as f:
         json.dump({"metrics": phase_amp_metrics}, f, ensure_ascii=False, indent=2)
 
     if len(full_eval_metrics) > 0:

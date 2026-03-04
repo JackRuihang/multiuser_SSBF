@@ -143,10 +143,10 @@ def merge_cfg(args):
 
 
 class CachedBeamformingDataset(torch.utils.data.Dataset):
-    def __init__(self, power, phase, amp, t_star, sigma2, user_idx, H_group=None):
+    def __init__(self, power, fft_real, fft_imag, t_star, sigma2, user_idx, H_group=None):
         self.power = torch.as_tensor(power, dtype=torch.float32)
-        self.phase = torch.as_tensor(phase, dtype=torch.float32)
-        self.amp = torch.as_tensor(amp, dtype=torch.float32)
+        self.fft_real = torch.as_tensor(fft_real, dtype=torch.float32)
+        self.fft_imag = torch.as_tensor(fft_imag, dtype=torch.float32)
         self.t_star = torch.as_tensor(t_star, dtype=torch.float32)
         self.sigma2 = torch.as_tensor(sigma2, dtype=torch.float32)
         self.user_idx = torch.as_tensor(user_idx, dtype=torch.int64)
@@ -156,10 +156,10 @@ class CachedBeamformingDataset(torch.utils.data.Dataset):
         return self.power.shape[0]
 
     def __getitem__(self, idx):
-        y = torch.stack([self.phase[idx], self.amp[idx]], dim=1)
+        y = torch.stack([self.fft_real[idx], self.fft_imag[idx]], dim=1)
         return {
             "input_power": self.power[idx],
-            "target_w_phase_amp": y,
+            "target_w_fft_ri": y,
             "target_t_star": self.t_star[idx],
             "sigma2": self.sigma2[idx],
             "user_idx": self.user_idx[idx],
@@ -175,6 +175,8 @@ def _dataset_cache_key(args):
         "bs_antenna_num", "bs_antenna_spacing", "ue_antenna_num", "ofdm_selected_subcarriers",
     ]
     payload = {k: getattr(args, k, None) for k in keys}
+    payload["target_repr"] = "fft_ri_v1"
+    payload["soc_sigma2_mode"] = "interference_only"
     raw = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12], payload
 
@@ -192,8 +194,8 @@ def build_or_load_dataset(args, rank):
             torch.save({
                 "meta": payload,
                 "power_measurements": ds.power_measurements,
-                "w_phase": ds.w_phase,
-                "w_amplitude": ds.w_amplitude,
+                "w_fft_real": ds.w_fft_real,
+                "w_fft_imag": ds.w_fft_imag,
                 "t_star": ds.t_star,
                 "sigma2": ds.sigma2,
                 "user_idx": ds.user_idx,
@@ -218,7 +220,7 @@ def build_or_load_dataset(args, rank):
             run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=rank)
         elif getattr(args, "debug", False) and (rank == 0):
             log_info("[CACHE DEBUG] cache missing H_group/W_group, skip debug analyses.")
-        return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
+        return CachedBeamformingDataset(obj["power_measurements"], obj["w_fft_real"], obj["w_fft_imag"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
 
     if args.enable_dataset_cache and cache_pt.exists():
         obj = torch.load(cache_pt, map_location="cpu", weights_only=False)
@@ -228,7 +230,7 @@ def build_or_load_dataset(args, rank):
             run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=rank)
         elif getattr(args, "debug", False) and (rank == 0):
             log_info("[CACHE DEBUG] cache missing H_group/W_group, skip debug analyses.")
-        return CachedBeamformingDataset(obj["power_measurements"], obj["w_phase"], obj["w_amplitude"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
+        return CachedBeamformingDataset(obj["power_measurements"], obj["w_fft_real"], obj["w_fft_imag"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
 
     ds = BeamformingDataset(scenario=args.scenario, args=args, global_rank=rank)
     if args.enable_dataset_cache and rank == 0:
@@ -236,8 +238,8 @@ def build_or_load_dataset(args, rank):
         torch.save({
             "meta": payload,
             "power_measurements": ds.power_measurements,
-            "w_phase": ds.w_phase,
-            "w_amplitude": ds.w_amplitude,
+            "w_fft_real": ds.w_fft_real,
+            "w_fft_imag": ds.w_fft_imag,
             "t_star": ds.t_star,
             "sigma2": ds.sigma2,
             "user_idx": ds.user_idx,
@@ -247,7 +249,7 @@ def build_or_load_dataset(args, rank):
         with open(cache_pt.parent / "meta.json", "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         log_info(f"[CACHE] saved dataset to {cache_pt}")
-    return CachedBeamformingDataset(ds.power_measurements, ds.w_phase, ds.w_amplitude, ds.t_star, ds.sigma2, ds.user_idx, H_group=ds.H_group)
+    return CachedBeamformingDataset(ds.power_measurements, ds.w_fft_real, ds.w_fft_imag, ds.t_star, ds.sigma2, ds.user_idx, H_group=ds.H_group)
 
 
 def _output_run_key(args):
@@ -263,6 +265,8 @@ def _output_run_key(args):
         "lr", "weight_decay", "batch_size", "seed",
     ]
     payload = {k: getattr(args, k, None) for k in keys}
+    payload["target_repr"] = "fft_ri_v1"
+    payload["soc_sigma2_mode"] = "interference_only"
     raw = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12], payload
 
@@ -276,10 +280,10 @@ def make_loader(dataset, batch_size, num_workers, pin_memory, distributed, rank,
 
 def batch_to_model_tensors(batch, device):
     prompt = batch["input_power"].to(device=device)
-    y = batch["target_w_phase_amp"].to(device=device)
+    y = batch["target_w_fft_ri"].to(device=device)
     b, k, two, m = y.shape
     if two != 2:
-        raise ValueError(f"target_w_phase_amp third dim must be 2, got {two}")
+        raise ValueError(f"target_w_fft_ri third dim must be 2, got {two}")
     x0 = y.permute(0, 2, 1, 3).reshape(b, 2 * k, m)
     return x0, prompt
 
@@ -287,9 +291,10 @@ def batch_to_model_tensors(batch, device):
 def _x0_to_w_complex(x0: torch.Tensor, total_power: float) -> torch.Tensor:
     b, c, m = x0.shape
     k = c // 2
-    phase = x0[:, :k, :]
-    amp = torch.relu(x0[:, k:, :])
-    w = amp.to(torch.complex64) * torch.exp(1j * phase.to(torch.complex64))
+    wr = x0[:, :k, :].to(torch.float32)
+    wi = x0[:, k:, :].to(torch.float32)
+    w_dft = torch.complex(wr, wi)
+    w = torch.fft.ifft(w_dft, dim=-1)
     p = torch.sum(torch.abs(w) ** 2, dim=(1, 2), keepdim=True)
     scale = torch.sqrt(torch.clamp(torch.as_tensor(total_power, device=x0.device, dtype=p.dtype), min=1e-12) / torch.clamp(p, min=1e-12))
     return w * scale
@@ -417,9 +422,9 @@ def main():
 
     sample = train_ds[0]
     in_power = sample["input_power"]
-    target = sample["target_w_phase_amp"]
+    target = sample["target_w_fft_ri"]
     if is_main(rank):
-        log_info(f"Sample shapes: input_power={tuple(in_power.shape)}, target_w_phase_amp={tuple(target.shape)}")
+        log_info(f"Sample shapes: input_power={tuple(in_power.shape)}, target_w_fft_ri={tuple(target.shape)}")
     k, _, m = target.shape
     in_channels = 2 * k
     prompt_dim = int(in_power.shape[-1])

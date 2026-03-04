@@ -1,5 +1,6 @@
 import time
 from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import torch
 from torch.utils.data import Dataset
@@ -14,6 +15,7 @@ from dataset.nonconvex_solver import (
     debug_mu_metrics,
     plot_beam_pattern_polar_compare,
     channel_coupling_analysis,
+    plot_beam_pattern_super_figure,
 )
 
 def select_active_users(channels, filter_zero, filter_around_median, args, global_rank=0):
@@ -98,6 +100,70 @@ def make_mrt_equal_power(H_group, P_total, eps=1e-30):
     W_mrt = np.sqrt(P_total / K) * U
     return W_mrt
 
+def run_debug_analyses(H_group, W_group, sigma2, args, global_rank=0):
+    if not getattr(args, "debug", False):
+        return
+
+    G, K, _ = H_group.shape
+    W_mrt_group = make_mrt_equal_power(H_group, args.bs_total_power).astype(np.complex64)
+
+    mu_sample_idxs = list(range(min(2, G)))
+    coupling_sample_idxs = list(range(min(8, G)))
+    plot_sample_idxs = list(range(min(8, G)))
+
+    for sample_idx in mu_sample_idxs:
+        debug_mu_metrics(H_group, W_group, sigma2, args.bs_total_power,
+                         sample_idx=sample_idx, max_users=min(K, 8), global_rank=global_rank)
+
+    for sample_idx in coupling_sample_idxs:
+        channel_coupling_analysis(H_group[sample_idx], eps=1e-12, sample_idx=sample_idx,
+                                  save=True, cfg=args, global_rank=global_rank)
+
+    for sample_idx in plot_sample_idxs:
+        users = range(min(K, 4))
+        plot_beam_pattern_polar_compare(W_mrt_group, W_group, cfg=args, sample_idx=sample_idx,
+                                        users_to_plot=users, theta_deg=np.arange(-90, 90.5, 0.5),
+                                        db_floor=-40, save=True, global_rank=global_rank)
+
+        plot_beam_pattern_super_figure(H_group[sample_idx], W_mrt_group[sample_idx], W_group[sample_idx],
+                                       cfg=args, sample_idx=sample_idx, users_to_plot=users,
+                                       theta_deg=np.arange(-90, 90.5, 0.5), db_floor=-40,
+                                       save=True, global_rank=global_rank)
+
+_WORKER_CTX = None
+
+
+def _init_group_worker(channels_active, K, M_t, solver, P, snr, snr_ref,
+                       rho_max_th, kappa_th, sinr_tol, do_structure_filter):
+    global _WORKER_CTX
+    _WORKER_CTX = {
+        "channels_active": channels_active,
+        "P": P,
+        "snr": snr,
+        "snr_ref": snr_ref,
+        "solver_obj": MaxMinSINRSOCP_DPP_A(K, M_t, solver=solver, verbose=False),
+        "rho_max_th": rho_max_th,
+        "kappa_th": kappa_th,
+        "sinr_tol": sinr_tol,
+        "do_structure_filter": do_structure_filter,
+    }
+
+
+def _solve_group_once(idx_tuple):
+    ctx = _WORKER_CTX
+    H = ctx["channels_active"][list(idx_tuple)]
+    sigma2 = 0.0  # interference-only SOC target (no noise term in solver)
+    rec = solve_and_validate_one_group(
+        H, ctx["P"], sigma2, ctx["solver_obj"],
+        rho_max_th=ctx["rho_max_th"], kappa_th=ctx["kappa_th"],
+        sinr_tol=ctx["sinr_tol"], do_structure_filter=ctx["do_structure_filter"]
+    )
+    if rec is None:
+        return None
+    rec["user_idx"] = np.array(idx_tuple, dtype=np.int32)
+    return rec
+
+
 def build_dataset_groups(channels_active, args, solver="CLARABEL", snr_ref="median", global_rank=0,
                          oversample_factor=5, max_rounds=50, rho_max_th=0.7, kappa_th=100.0,
                          sinr_tol=1e-2, do_structure_filter=True):
@@ -107,39 +173,86 @@ def build_dataset_groups(channels_active, args, solver="CLARABEL", snr_ref="medi
     G_target = args.num_groups
     K = args.users_per_group
     M_t = channels_active.shape[-1]
+    workers = int(getattr(args, "dataset_build_workers", 1) or 1)
 
-    solver_obj = MaxMinSINRSOCP_DPP_A(K, M_t, solver=solver, verbose=False)
     records = []
+    t_build0 = time.time()
 
-    for rd in range(max_rounds):
-        seen = set()
-        need = G_target - len(records)
-        if need <= 0:
-            break
-        G_try = int(max(need * oversample_factor, need))
-        groups_idx = groups_iid_sample(U_total, G_try, K, seed=args.seed + rd, replace=False)
+    if workers <= 1:
+        solver_obj = MaxMinSINRSOCP_DPP_A(K, M_t, solver=solver, verbose=False)
 
-        for g in range(groups_idx.shape[0]):
-            idx = tuple(sorted(map(int, groups_idx[g])))
-            if idx in seen:
-                continue
-            seen.add(idx)
-
-            # t0 = time.time()
-            H = channels_active[list(idx)]
-            sigma2 = snrdb_to_sigma2_from_channel(H, P, snr_db=snr, ref=snr_ref) if snr is not None else 0.0
-            rec = solve_and_validate_one_group(H, P, sigma2, solver_obj,
-                                               rho_max_th=rho_max_th, kappa_th=kappa_th,
-                                               sinr_tol=sinr_tol, do_structure_filter=do_structure_filter)
-            if rec is None:
-                continue
-            rec["user_idx"] = np.array(idx, dtype=np.int32)
-            records.append(rec)
-            # log_info(f"Round {rd}, group {len(records)}/{G_target}, time={time.time()-t0:.2f}s", global_rank=global_rank)
-            if len(records) >= G_target:
+        for rd in range(max_rounds):
+            t_rd0 = time.time()
+            seen = set()
+            need = G_target - len(records)
+            if need <= 0:
                 break
+            G_try = int(max(need * oversample_factor, need))
+            groups_idx = groups_iid_sample(U_total, G_try, K, seed=args.seed + rd, replace=False)
 
-        log_info(f"[Round {rd}] kept={len(records)}/{G_target}, seen={len(seen)}", global_rank=global_rank)
+            for g in range(groups_idx.shape[0]):
+                idx = tuple(sorted(map(int, groups_idx[g])))
+                if idx in seen:
+                    continue
+                seen.add(idx)
+
+                H = channels_active[list(idx)]
+                sigma2 = 0.0  # interference-only SOC target (no noise term in solver)
+                rec = solve_and_validate_one_group(H, P, sigma2, solver_obj,
+                                                   rho_max_th=rho_max_th, kappa_th=kappa_th,
+                                                   sinr_tol=sinr_tol, do_structure_filter=do_structure_filter)
+                if rec is None:
+                    continue
+                rec["user_idx"] = np.array(idx, dtype=np.int32)
+                records.append(rec)
+                if len(records) >= G_target:
+                    break
+
+            log_info(f"[Round {rd}] kept={len(records)}/{G_target}, seen={len(seen)}, round_time={time.time()-t_rd0:.2f}s, total_time={time.time()-t_build0:.2f}s", global_rank=global_rank)
+    else:
+        log_info(f"[DATASET] parallel build enabled: workers={workers}", global_rank=global_rank)
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_group_worker,
+            initargs=(channels_active, K, M_t, solver, P, snr, snr_ref,
+                      rho_max_th, kappa_th, sinr_tol, do_structure_filter),
+        ) as ex:
+            for rd in range(max_rounds):
+                t_rd0 = time.time()
+                seen = set()
+                need = G_target - len(records)
+                if need <= 0:
+                    break
+                G_try = int(max(need * oversample_factor, need))
+                groups_idx = groups_iid_sample(U_total, G_try, K, seed=args.seed + rd, replace=False)
+
+                unique_groups = []
+                for g in range(groups_idx.shape[0]):
+                    idx = tuple(sorted(map(int, groups_idx[g])))
+                    if idx in seen:
+                        continue
+                    seen.add(idx)
+                    unique_groups.append(idx)
+
+                chunk_submit = max(256, workers * 64)
+                processed = 0
+                valid_in_round = 0
+                for c0 in range(0, len(unique_groups), chunk_submit):
+                    batch_groups = unique_groups[c0:c0 + chunk_submit]
+                    chunksize = max(1, len(batch_groups) // (workers * 4))
+                    for rec in ex.map(_solve_group_once, batch_groups, chunksize=chunksize):
+                        processed += 1
+                        if rec is not None:
+                            records.append(rec)
+                            valid_in_round += 1
+                            if len(records) >= G_target:
+                                break
+                    if (processed % max(200, chunk_submit) == 0) or (c0 + chunk_submit >= len(unique_groups)):
+                        log_info(f"[Round {rd}] progress {processed}/{len(unique_groups)} | valid={valid_in_round} | kept_total={len(records)}/{G_target}", global_rank=global_rank)
+                    if len(records) >= G_target:
+                        break
+
+                log_info(f"[Round {rd}] kept={len(records)}/{G_target}, seen={len(seen)}, round_time={time.time()-t_rd0:.2f}s, total_time={time.time()-t_build0:.2f}s", global_rank=global_rank)
 
     if len(records) == 0:
         raise RuntimeError("No valid groups collected.")
@@ -151,6 +264,7 @@ def build_dataset_groups(channels_active, args, solver="CLARABEL", snr_ref="medi
     s2_out = np.array([records[i]["sigma2"] for i in range(G_final)], dtype=np.float32)
     idx_out = np.stack([records[i]["user_idx"] for i in range(G_final)], axis=0)
     summary = summarize_records(records[:G_final], global_rank=global_rank)
+    log_info(f"[DATASET] build finished: kept={G_final}/{G_target}, total_build_time={time.time()-t_build0:.2f}s", global_rank=global_rank)
     return H_out, W_out, t_out, s2_out, idx_out, records, summary
 
 class BeamformingDataset(Dataset):
@@ -178,39 +292,23 @@ class BeamformingDataset(Dataset):
         self.W_mrt_group = make_mrt_equal_power(self.H_group, self.args.bs_total_power).astype(np.complex64)
 
         W_dft = np.fft.fft(self.W_group, axis=-1)
-        self.w_phase = np.angle(W_dft).astype(np.float32)
-        self.w_amplitude = np.abs(W_dft).astype(np.float32)
+        self.w_fft_real = np.real(W_dft).astype(np.float32)
+        self.w_fft_imag = np.imag(W_dft).astype(np.float32)
 
         log_info(f"Dataset ready: G={G}, K={K}, M={M}, B={B}", global_rank=global_rank)
 
-        if getattr(self.args, "debug", False):
-            mu_sample_idxs = list(range(min(2, G)))
-            coupling_sample_idxs = list(range(min(8, G)))
-            plot_sample_idxs = list(range(min(8, G)))
-
-            for sample_idx in mu_sample_idxs:
-                debug_mu_metrics(self.H_group, self.W_group, self.sigma2, self.args.bs_total_power,
-                                 sample_idx=sample_idx, max_users=min(K, 8), global_rank=global_rank)
-
-            for sample_idx in coupling_sample_idxs:
-                channel_coupling_analysis(self.H_group[sample_idx], eps=1e-12, sample_idx=sample_idx,
-                                          save=True, cfg=self.args, global_rank=global_rank)
-
-            for sample_idx in plot_sample_idxs:
-                plot_beam_pattern_polar_compare(self.W_mrt_group, self.W_group, cfg=self.args, sample_idx=sample_idx,
-                                                users_to_plot=range(min(K, 4)), theta_deg=np.arange(-90, 90.5, 0.5),
-                                                db_floor=-40, save=True, global_rank=global_rank)
+        run_debug_analyses(self.H_group, self.W_group, self.sigma2, self.args, global_rank=global_rank)
 
     def __len__(self):
         return self.H_group.shape[0]
 
     def __getitem__(self, idx):
         x = torch.tensor(self.power_measurements[idx], dtype=torch.float32)
-        y = torch.tensor(np.stack([self.w_phase[idx], self.w_amplitude[idx]], axis=1), dtype=torch.float32)
+        y = torch.tensor(np.stack([self.w_fft_real[idx], self.w_fft_imag[idx]], axis=1), dtype=torch.float32)
         t = torch.tensor(self.t_star[idx], dtype=torch.float32)
         return {
             "input_power": x,
-            "target_w_phase_amp": y,
+            "target_w_fft_ri": y,
             "target_t_star": t,
             "sigma2": torch.tensor(self.sigma2[idx], dtype=torch.float32),
             "user_idx": torch.tensor(self.user_idx[idx], dtype=torch.int64),
@@ -240,6 +338,6 @@ if __name__ == "__main__":
 
     ds = BeamformingDataset(cfg.scenario, cfg, global_rank=0)
     one = ds[0]
-    log_info(f"sample shapes: input={tuple(one['input_power'].shape)}, target={tuple(one['target_w_phase_amp'].shape)}", global_rank=0)
+    log_info(f"sample shapes: input={tuple(one['input_power'].shape)}, target={tuple(one['target_w_fft_ri'].shape)}", global_rank=0)
     log_info(f"sample t_star: {one['target_t_star']:.4f}, sigma2: {one['sigma2']:.4e}", global_rank=0)
     log_info(f"sample user_idx: {one['user_idx'].tolist()}", global_rank=0)
