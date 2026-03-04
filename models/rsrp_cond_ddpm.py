@@ -611,21 +611,29 @@ class DDPMSampler:
     def set_inference_steps(self, num_inference_steps=50):
         if not (1 <= int(num_inference_steps) <= int(self.num_training_steps)):
             raise ValueError(f"num_inference_steps must be in [1, {self.num_training_steps}], got {num_inference_steps}")
-        self.num_inference_steps = num_inference_steps
-        step_ratio = self.num_training_steps // self.num_inference_steps
-        timesteps = (np.arange(0, num_inference_steps) * step_ratio).round()[::-1].copy().astype(np.int64)
-        self.timesteps = torch.from_numpy(timesteps)
+        self.num_inference_steps = int(num_inference_steps)
+        # Build descending training-step indices with linspace; guarantee terminal step 0.
+        t = np.linspace(0, self.num_training_steps - 1, self.num_inference_steps, dtype=np.float64)
+        t = np.rint(t).astype(np.int64)[::-1]
+        # keep order while dropping accidental duplicates
+        seen = set()
+        uniq = []
+        for v in t.tolist():
+            if v not in seen:
+                uniq.append(v)
+                seen.add(v)
+        if uniq[-1] != 0:
+            uniq.append(0)
+        self.timesteps = torch.from_numpy(np.asarray(uniq, dtype=np.int64))
 
     def _get_previous_timestep(self, timestep: int) -> int:
         if not hasattr(self, "timesteps") or self.timesteps is None:
             raise RuntimeError("set_inference_steps() must be called before stepping")
         t = int(timestep)
         ts = self.timesteps.cpu().numpy().tolist()
-        try:
-            idx = ts.index(t)
-        except ValueError:
-            # fallback to nearest lower timestep
-            idx = int(np.argmin(np.abs(np.asarray(ts) - t)))
+        if t not in ts:
+            raise ValueError(f"timestep {t} not found in inference schedule")
+        idx = ts.index(t)
         if idx == len(ts) - 1:
             return -1
         return int(ts[idx + 1])
@@ -712,18 +720,27 @@ class DDIMSampler:
     def set_inference_steps(self, num_inference_steps=50):
         if not (1 <= int(num_inference_steps) <= int(self.num_training_steps)):
             raise ValueError(f"num_inference_steps must be in [1, {self.num_training_steps}], got {num_inference_steps}")
-        self.num_inference_steps = num_inference_steps
-        step_ratio = self.num_training_steps // self.num_inference_steps
-        timesteps = (np.arange(0, num_inference_steps) * step_ratio).round()[::-1].copy().astype(np.int64)
-        self.timesteps = torch.from_numpy(timesteps)
+        self.num_inference_steps = int(num_inference_steps)
+        # Build descending training-step indices with linspace; guarantee terminal step 0.
+        t = np.linspace(0, self.num_training_steps - 1, self.num_inference_steps, dtype=np.float64)
+        t = np.rint(t).astype(np.int64)[::-1]
+        # keep order while dropping accidental duplicates
+        seen = set()
+        uniq = []
+        for v in t.tolist():
+            if v not in seen:
+                uniq.append(v)
+                seen.add(v)
+        if uniq[-1] != 0:
+            uniq.append(0)
+        self.timesteps = torch.from_numpy(np.asarray(uniq, dtype=np.int64))
 
     def _get_previous_timestep(self, timestep: int) -> int:
         t = int(timestep)
         ts = self.timesteps.cpu().numpy().tolist()
-        try:
-            idx = ts.index(t)
-        except ValueError:
-            idx = int(np.argmin(np.abs(np.asarray(ts) - t)))
+        if t not in ts:
+            raise ValueError(f"timestep {t} not found in inference schedule")
+        idx = ts.index(t)
         if idx == len(ts) - 1:
             return -1
         return int(ts[idx + 1])
