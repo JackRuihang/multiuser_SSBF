@@ -288,33 +288,33 @@ def sample_with_trace(ddpm, rsrp_prompt, out_shape, num_inference_steps, save_st
 
 
 def plot_fft_ri_diff_for_sample(sample_name, pred_r, pred_i, gt_r, gt_i, save_dir):
-    """Visualize predicted vs GT phase/amp and absolute errors."""
+    """Visualize predicted vs GT FFT real/imag and absolute errors."""
     fig, axes = plt.subplots(2, 3, figsize=(14, 7))
 
-    im00 = axes[0, 0].imshow(gt_phase, aspect='auto', cmap='twilight', vmin=-np.pi, vmax=np.pi)
+    im00 = axes[0, 0].imshow(gt_r, aspect='auto', cmap='coolwarm')
     axes[0, 0].set_title('GT FFT real')
     fig.colorbar(im00, ax=axes[0, 0], fraction=0.046, pad=0.04)
 
-    im01 = axes[0, 1].imshow(pred_phase, aspect='auto', cmap='twilight', vmin=-np.pi, vmax=np.pi)
+    im01 = axes[0, 1].imshow(pred_r, aspect='auto', cmap='coolwarm')
     axes[0, 1].set_title('Pred FFT real')
     fig.colorbar(im01, ax=axes[0, 1], fraction=0.046, pad=0.04)
 
-    phase_abs = np.abs(pred_r - gt_r)
-    im02 = axes[0, 2].imshow(phase_abs, aspect='auto', cmap='magma')
+    real_abs = np.abs(pred_r - gt_r)
+    im02 = axes[0, 2].imshow(real_abs, aspect='auto', cmap='magma')
     axes[0, 2].set_title('|real error|')
     fig.colorbar(im02, ax=axes[0, 2], fraction=0.046, pad=0.04)
 
-    amp_max = max(float(np.max(gt_i)), float(np.max(pred_i)), 1e-12)
-    im10 = axes[1, 0].imshow(gt_i, aspect='auto', cmap='viridis', vmin=-amp_max, vmax=amp_max)
+    im_max = max(float(np.max(np.abs(gt_i))), float(np.max(np.abs(pred_i))), 1e-12)
+    im10 = axes[1, 0].imshow(gt_i, aspect='auto', cmap='viridis', vmin=-im_max, vmax=im_max)
     axes[1, 0].set_title('GT FFT imag')
     fig.colorbar(im10, ax=axes[1, 0], fraction=0.046, pad=0.04)
 
-    im11 = axes[1, 1].imshow(pred_i, aspect='auto', cmap='viridis', vmin=-amp_max, vmax=amp_max)
+    im11 = axes[1, 1].imshow(pred_i, aspect='auto', cmap='viridis', vmin=-im_max, vmax=im_max)
     axes[1, 1].set_title('Pred FFT imag')
     fig.colorbar(im11, ax=axes[1, 1], fraction=0.046, pad=0.04)
 
-    amp_abs = np.abs(pred_i - gt_i)
-    im12 = axes[1, 2].imshow(amp_abs, aspect='auto', cmap='magma')
+    imag_abs = np.abs(pred_i - gt_i)
+    im12 = axes[1, 2].imshow(imag_abs, aspect='auto', cmap='magma')
     axes[1, 2].set_title('|imag error|')
     fig.colorbar(im12, ax=axes[1, 2], fraction=0.046, pad=0.04)
 
@@ -352,9 +352,9 @@ def plot_timeline_for_sample(sample_name, pred_traces, gt_w, w_mrt, H, users_to_
             ax = axes[r, c]
             x_t = pred_traces[t][0]  # (2K,M)
             k = x_t.shape[0] // 2
-            phase = x_t[:k, :]
-            amp = x_t[k:, :]
-            w_t = fft_ri_to_w(np.stack([phase, amp], axis=1))
+            wr_t = x_t[:k, :]
+            wi_t = x_t[k:, :]
+            w_t = fft_ri_to_w(np.stack([wr_t, wi_t], axis=1))
             _, bp_db = beam_pattern_db_nonconvex_style(w_t[u], d_lambda=d_lambda, theta_deg=theta_deg, db_floor=db_floor)
             ax.plot(theta_rad, bp_db, linewidth=1.6, color="tab:blue")
             ax.set_title(f"t={t}")
