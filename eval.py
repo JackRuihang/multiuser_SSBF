@@ -155,11 +155,11 @@ def split_indices(n, train_ratio, val_ratio, seed):
     }
 
 
-def fft_ri_to_w(phase_amp):
-    # phase_amp: (K,2,M)
-    phase = phase_amp[:, 0, :]
-    amp = phase_amp[:, 1, :]
-    w_dft = amp * np.exp(1j * phase)
+def fft_ri_to_w(fft_ri):
+    # fft_ri: (K,2,M), channel0=real, channel1=imag of FFT(W)
+    wr = fft_ri[:, 0, :]
+    wi = fft_ri[:, 1, :]
+    w_dft = wr + 1j * wi
     w = np.fft.ifft(w_dft, axis=-1)
     return w.astype(np.complex64)
 
@@ -533,7 +533,7 @@ def main():
     saved = []
     numeric_checks = []
     eval_metrics = []
-    phase_amp_metrics = []
+    fft_ri_metrics = []
     for li in local_ids:
         ds_idx = split_idx[li]
         batch = dataset[ds_idx]
@@ -545,8 +545,8 @@ def main():
             raise RuntimeError("H_group is required for eval super figure (W_mrt/coupling). Please rebuild cache with H_group.")
         w_mrt = make_mrt_equal_power_from_H(H, float(args.bs_total_power))
 
-        gt_phase = gt_fft_ri[:, 0, :]
-        gt_amp = gt_fft_ri[:, 1, :]
+        gt_r = gt_fft_ri[:, 0, :]
+        gt_i = gt_fft_ri[:, 1, :]
 
         # power normalization for fair comparison
         P_total = float(getattr(args, "bs_total_power", 1.0))
@@ -579,9 +579,9 @@ def main():
             )
             x0_c = traces_c[0][0]  # (2K, M)
             k_c = x0_c.shape[0] // 2
-            phase_c = x0_c[:k_c, :]
-            amp_c = x0_c[k_c:, :]
-            pred_w_c = fft_ri_to_w(np.stack([phase_c, amp_c], axis=1))
+            pred_r_c = x0_c[:k_c, :]
+            pred_i_c = x0_c[k_c:, :]
+            pred_w_c = fft_ri_to_w(np.stack([pred_r_c, pred_i_c], axis=1))
             pred_w_c_n = normalize_total_power(pred_w_c, P_total=P_total)
             st_c = compute_sinr_stats(H, pred_w_c_n, sigma2)
             score = st_c["sinr_min"] if args.candidate_select_metric == "min_sinr" else st_c["sum_rate"]
@@ -596,9 +596,9 @@ def main():
             if score > best_score:
                 best_score = float(score)
                 best_seed = int(cand_seed)
-                best_pred = (phase_c, amp_c, pred_w_c_n, st_c, traces_c)
+                best_pred = (pred_r_c, pred_i_c, pred_w_c_n, st_c, traces_c)
 
-        pred_phase, pred_amp, pred_w_n, st_pred, best_traces0 = best_pred
+        pred_r, pred_i, pred_w_n, st_pred, best_traces0 = best_pred
         if int(max(1, args.num_candidates)) == 1:
             traces, _ = sample_with_trace(
                 ddpm=ddpm,
@@ -626,7 +626,7 @@ def main():
 
         sample_name = f"split-{args.split}_local{li:03d}_ds{ds_idx:05d}"
         out_png = plot_timeline_for_sample(sample_name, traces, gt_w_n, w_mrt_n, H, users_to_plot, args, args.out_dir)
-        diff_png = plot_fft_ri_diff_for_sample(sample_name, pred_phase, pred_amp, gt_phase, gt_amp, args.out_dir)
+        diff_png = plot_fft_ri_diff_for_sample(sample_name, pred_r, pred_i, gt_r, gt_i, args.out_dir)
         saved.append({"sample": sample_name, "index": int(ds_idx), "image": out_png, "fft_ri_diff_image": diff_png, "best_seed": int(best_seed), "num_candidates": int(max(1, args.num_candidates))})
 
         mrec = {
@@ -646,18 +646,19 @@ def main():
             "gap_min_pred_to_opt_db": float(st_pred["sinr_min_db"] - st_sinr["sinr_min_db"]),
         }
         eval_metrics.append(mrec)
-        phase_err = np.angle(np.exp(1j * (pred_phase - gt_phase)))
-        pmae = float(np.mean(np.abs(phase_err)))
-        prmse = float(np.sqrt(np.mean(phase_err ** 2)))
-        amae = float(np.mean(np.abs(pred_amp - gt_amp)))
-        armse = float(np.sqrt(np.mean((pred_amp - gt_amp) ** 2)))
-        phase_amp_metrics.append({
+        r_err = pred_r - gt_r
+        i_err = pred_i - gt_i
+        r_mae = float(np.mean(np.abs(r_err)))
+        r_rmse = float(np.sqrt(np.mean(r_err ** 2)))
+        i_mae = float(np.mean(np.abs(i_err)))
+        i_rmse = float(np.sqrt(np.mean(i_err ** 2)))
+        fft_ri_metrics.append({
             "sample": sample_name,
             "index": int(ds_idx),
-            "phase_mae_rad": pmae,
-            "phase_rmse_rad": prmse,
-            "amp_mae": amae,
-            "amp_rmse": armse,
+            "fft_real_mae": r_mae,
+            "fft_real_rmse": r_rmse,
+            "fft_imag_mae": i_mae,
+            "fft_imag_rmse": i_rmse,
         })
 
         log_info(f"[CAND] {sample_name} | best_seed={best_seed} | candidates={int(max(1, args.num_candidates))} | metric={args.candidate_select_metric}")
@@ -667,7 +668,7 @@ def main():
             f"mrt={st_mrt['sinr_min_db']:.2f}/{st_mrt['sinr_med_db']:.2f}/{st_mrt['sinr_mean_db']:.2f} dB | "
             f"opt={st_sinr['sinr_min_db']:.2f}/{st_sinr['sinr_med_db']:.2f}/{st_sinr['sinr_mean_db']:.2f} dB"
         )
-        log_info(f"[PHASE/AMP] {sample_name} | phase_mae={pmae:.4f} rad, phase_rmse={prmse:.4f} rad, amp_mae={amae:.4e}, amp_rmse={armse:.4e}")
+        log_info(f"[FFT_RI] {sample_name} | real_mae={r_mae:.4e}, real_rmse={r_rmse:.4e}, imag_mae={i_mae:.4e}, imag_rmse={i_rmse:.4e}")
 
         log_info(f"[Saved] {out_png}")
         log_info(f"[Saved] {diff_png}")
@@ -714,9 +715,9 @@ def main():
                 )
                 x0_c = traces_c[0][0]
                 k_c = x0_c.shape[0] // 2
-                phase_c = x0_c[:k_c, :]
-                amp_c = x0_c[k_c:, :]
-                pred_w_c = fft_ri_to_w(np.stack([phase_c, amp_c], axis=1))
+                pred_r_c = x0_c[:k_c, :]
+                pred_i_c = x0_c[k_c:, :]
+                pred_w_c = fft_ri_to_w(np.stack([pred_r_c, pred_i_c], axis=1))
                 pred_w_c_n = normalize_total_power(pred_w_c, P_total=P_total)
                 st_c = compute_sinr_stats(H, pred_w_c_n, sigma2)
                 score = st_c["sinr_min"] if args.candidate_select_metric == "min_sinr" else st_c["sum_rate"]
@@ -781,7 +782,7 @@ def main():
         json.dump({"metrics": full_eval_metrics}, f, ensure_ascii=False, indent=2)
 
     with open(os.path.join(args.out_dir, "eval_fft_ri_metrics.json"), "w", encoding="utf-8") as f:
-        json.dump({"metrics": phase_amp_metrics}, f, ensure_ascii=False, indent=2)
+        json.dump({"metrics": fft_ri_metrics}, f, ensure_ascii=False, indent=2)
 
     if len(full_eval_metrics) > 0:
         import numpy as _np
