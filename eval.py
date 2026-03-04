@@ -434,7 +434,14 @@ def main():
         ckpt_path = Path(args.ckpt)
         ckpt_name = ckpt_path.stem
         run_tag = ckpt_path.parent.name if ckpt_path.parent.name.startswith("run_") else "run_unknown"
-        base_out = f"{run_tag}_{ckpt_name}_{ts}"
+        base_out = (
+            f"{run_tag}_{ckpt_name}"
+            f"_{args.split}"
+            f"_{args.sampler}s{int(args.num_inference_steps)}"
+            f"_eta{float(args.ddim_eta):.2f}"
+            f"_cand{int(max(1,args.num_candidates))}_{args.candidate_select_metric}"
+            f"_{ts}"
+        )
         if int(args.num_shards) > 1:
             base_out = f"{base_out}_shard{int(args.shard_id):02d}of{int(args.num_shards):02d}"
         args.out_dir = str(Path(args.output_folder) / "eval_outputs" / base_out)
