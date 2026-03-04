@@ -57,16 +57,26 @@ def summarize(metrics):
 
 
 def group_shard_dirs(root: Path):
-    pat = re.compile(r"^(?P<base>.+)_shard\d+of\d+$")
+    # Support both legacy flat dirs: <base>_shardXXofYY
+    # and new nested dirs: <base>/shardXXofYY
+    pat_flat = re.compile(r"^(?P<base>.+)_shard\d+of\d+$")
+    pat_shard = re.compile(r"^shard\d+of\d+$")
     groups = {}
+
     for d in root.iterdir():
         if not d.is_dir():
             continue
-        m = pat.match(d.name)
-        if not m:
+
+        m = pat_flat.match(d.name)
+        if m:
+            base = m.group("base")
+            groups.setdefault(base, []).append(d)
             continue
-        base = m.group("base")
-        groups.setdefault(base, []).append(d)
+
+        sub_shards = [x for x in d.iterdir() if x.is_dir() and pat_shard.match(x.name)]
+        if sub_shards:
+            groups.setdefault(d.name, []).extend(sorted(sub_shards, key=lambda x: x.name))
+
     return groups
 
 
@@ -103,7 +113,12 @@ def main():
         merged_metrics.extend(ms)
         sources.append({"dir": str(d), "n_metrics": len(ms)})
 
-    out_dir = root / f"{base}_merged"
+    # If shards are nested under root/base, put merged there; else keep legacy root/base_merged
+    first_dir = shards[0]
+    if first_dir.parent != root:
+        out_dir = first_dir.parent / "merged"
+    else:
+        out_dir = root / f"{base}_merged"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     (out_dir / "eval_sinr_metrics_merged.json").write_text(
