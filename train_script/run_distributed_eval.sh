@@ -10,6 +10,7 @@ NUM_GPUS=2
 CONDA_ENV=""
 EVAL_ARGS=""
 EXCLUSIVE_MODE=0
+MASTER_PORT=""
 
 mkdir -p "$LOCK_DIR"
 
@@ -25,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --max-util) MAX_UTIL="$2"; shift 2 ;;
     --eval-args) EVAL_ARGS="$2"; shift 2 ;;
     --exclusive-mode) EXCLUSIVE_MODE=1; shift 1 ;;
+    --master-port) MASTER_PORT="$2"; shift 2 ;;
     *) die "Unknown arg: $1" ;;
   esac
 done
@@ -43,6 +45,29 @@ conda activate "$CONDA_ENV" || die "Failed to activate conda env: $CONDA_ENV"
 cd "$PROJECT_DIR" || die "Cannot cd to $PROJECT_DIR"
 command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found"
 command -v torchrun >/dev/null 2>&1 || die "torchrun not found"
+
+pick_free_port() {
+  python - <<'PY'
+import socket
+for p in range(29500, 29999):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(("127.0.0.1", p))
+        print(p)
+        s.close()
+        break
+    except OSError:
+        s.close()
+        continue
+else:
+    raise SystemExit(1)
+PY
+}
+
+if [[ -z "$MASTER_PORT" ]]; then
+  MASTER_PORT="$(pick_free_port)" || die "Failed to find a free master_port"
+fi
 
 LOCK_FDS=()
 SELECTED_GPUS=()
@@ -129,9 +154,9 @@ if [[ "$EXCLUSIVE_MODE" -eq 1 ]]; then
 fi
 
 NPROC=${#SELECTED_GPUS[@]}
-log "Launching eval torchrun with nproc_per_node=$NPROC"
+log "Launching eval torchrun with nproc_per_node=$NPROC, master_port=$MASTER_PORT"
 set +e
-torchrun --nproc_per_node="$NPROC" eval.py $EVAL_ARGS
+torchrun --master_port="$MASTER_PORT" --nproc_per_node="$NPROC" eval.py $EVAL_ARGS
 RC=$?
 set -e
 
