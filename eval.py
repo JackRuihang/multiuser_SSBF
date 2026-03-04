@@ -429,7 +429,6 @@ def main():
     else:
         device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     if args.out_dir is None:
         ckpt_path = Path(args.ckpt)
         ckpt_name = ckpt_path.stem
@@ -440,7 +439,6 @@ def main():
             f"_{args.sampler}s{int(args.num_inference_steps)}"
             f"_eta{float(args.ddim_eta):.2f}"
             f"_cand{int(max(1,args.num_candidates))}_{args.candidate_select_metric}"
-            f"_{ts}"
         )
         if int(args.num_shards) > 1:
             args.out_dir = str(Path(args.output_folder) / "eval_outputs" / eval_key / f"shard{int(args.shard_id):02d}of{int(args.num_shards):02d}")
