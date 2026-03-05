@@ -245,7 +245,6 @@ def main():
     ap.add_argument("--split_indices_path", required=True)
     ap.add_argument("--dataset_cache_root", required=True)
     ap.add_argument("--split", default="val", choices=["train", "val", "test"])
-    ap.add_argument("--max_groups", type=int, default=128)
     ap.add_argument("--num_inference_steps", type=int, default=200)
     ap.add_argument("--sampler", default="ddim", choices=["ddpm", "ddim"])
     ap.add_argument("--ddim_eta", type=float, default=0.0)
@@ -290,7 +289,7 @@ def main():
     W_opt = obj["W_group"]
 
     split_obj = json.loads(Path(args.split_indices_path).read_text())
-    split_all = split_obj[f"{args.split}_indices"][: args.max_groups]
+    split_all = split_obj[f"{args.split}_indices"]
     split_idx = split_all[args.shard_id::args.num_shards]
 
     print(
@@ -312,7 +311,7 @@ def main():
     base_key = (
         f"single2multi_{run_s}_to_{run_m}_{args.split}_"
         f"{args.sampler}s{int(args.num_inference_steps)}_eta{float(args.ddim_eta):.2f}_"
-        f"G{int(args.max_groups)}"
+        f"Gall"
     )
     if args.exp_tag:
         base_key = f"{base_key}_{args.exp_tag}"
