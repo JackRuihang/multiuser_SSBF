@@ -456,7 +456,30 @@ def main():
                     db_floor=-40,
                 )
 
+
     (out / "single2multi_soc_metrics.json").write_text(json.dumps({"metrics": recs}, indent=2, ensure_ascii=False))
+
+    # per-sample human-readable compare table (one file per shard)
+    recs_sorted = sorted(recs, key=lambda x: int(x.get("ds_idx", -1)))
+    csv_lines = [
+        "ds_idx,single_min_db,soc_min_db,mrt_min_db,wsinr_min_db,gap_soc_to_opt_min_db,gap_soc_to_mrt_min_db,single_sum_rate,soc_sum_rate,mrt_sum_rate,wsinr_sum_rate"
+    ]
+    txt_lines = [
+        "ds_idx | single(dB) | soc(dB) | mrt(dB) | wsinr(dB) | soc-opt(dB) | soc-mrt(dB)"
+    ]
+    for r in recs_sorted:
+        csv_lines.append(
+            f"{int(r['ds_idx'])},{r['single_min_db']:.6f},{r['soc_from_single_min_db']:.6f},{r['mrt_min_db']:.6f},{r['opt_min_db']:.6f},"
+            f"{r['gap_soc_to_opt_min_db']:.6f},{r['gap_soc_to_mrt_min_db']:.6f},{r['single_sum_rate']:.6f},{r['soc_from_single_sum_rate']:.6f},"
+            f"{r['mrt_sum_rate']:.6f},{r['opt_sum_rate']:.6f}"
+        )
+        txt_lines.append(
+            f"{int(r['ds_idx']):5d} | {r['single_min_db']:9.3f} | {r['soc_from_single_min_db']:7.3f} | {r['mrt_min_db']:7.3f} | "
+            f"{r['opt_min_db']:9.3f} | {r['gap_soc_to_opt_min_db']:11.3f} | {r['gap_soc_to_mrt_min_db']:11.3f}"
+        )
+
+    (out / "single2multi_soc_compare.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+    (out / "single2multi_soc_compare.txt").write_text("\n".join(txt_lines) + "\n", encoding="utf-8")
 
     gap = np.array([r["gap_soc_to_opt_min_db"] for r in recs], dtype=float)
     gap_mrt = np.array([r["gap_soc_to_mrt_min_db"] for r in recs], dtype=float)
