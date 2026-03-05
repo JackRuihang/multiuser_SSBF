@@ -119,6 +119,7 @@ def main():
     ap.add_argument("--output_folder", default="/home/ruihang/dataset/DeepMIMO/output")
     ap.add_argument("--exp_tag", default="")
     ap.add_argument("--out_dir", default=None)
+    ap.add_argument("--log_every", type=int, default=10)
     args = ap.parse_args()
 
     # torchrun auto-shard
@@ -156,6 +157,9 @@ def main():
     split_all = split_obj[f"{args.split}_indices"][: args.max_groups]
     split_idx = split_all[args.shard_id::args.num_shards]
 
+    print(f"[S2M] rank={rank} local_rank={os.environ.get('LOCAL_RANK','0')} shard={args.shard_id}/{args.num_shards} "
+          f"device={device} split={args.split} local_groups={len(split_idx)} global_groups={len(split_all)}", flush=True)
+
     K = int(a_m["users_per_group"])
     M = int(a_m["bs_antenna_num"])
     P_total = float(a_m.get("bs_total_power", 1.0))
@@ -166,6 +170,8 @@ def main():
     recs = []
 
     for local_n, ds_idx in enumerate(split_idx):
+        if local_n % max(1, int(args.log_every)) == 0:
+            print(f"[S2M][shard {args.shard_id:02d}] progress {local_n}/{len(split_idx)}", flush=True)
         H_true = H_group[ds_idx].astype(np.complex64)
         W_single = np.zeros((K, M), dtype=np.complex64)
 
@@ -249,7 +255,7 @@ def main():
     }
     (out / "single2multi_soc_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
 
-    print(f"[DONE] out={out}")
+    print(f"[DONE] shard={args.shard_id:02d} n_local={len(recs)} out={out}", flush=True)
 
 
 if __name__ == "__main__":
