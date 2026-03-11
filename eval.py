@@ -13,6 +13,7 @@ from config.config import Config
 from config.logging_config import setup_logging, log_info
 from dataset.dataset import BeamformingDataset, run_debug_analyses, log_dataset_sinr_summary
 from models.rsrp_cond_ddpm import RSRPConditionalUNet1D, RSRPConditionalDDPM, DDPMSampler, DDIMSampler
+from models.rsrp_cond_dit import RSRPConditionalDiT1D
 
 
 class CachedBeamformingDataset(torch.utils.data.Dataset):
@@ -128,9 +129,13 @@ def apply_ckpt_train_args(args, cli_args, ckpt):
         "DFT_codebook_size", "DFT_select_codebook_size", "num_groups", "users_per_group", "seed",
         "bs_total_power", "bs_antenna_num", "bs_antenna_spacing", "ue_antenna_num", "ofdm_selected_subcarriers",
         "train_ratio", "val_ratio",
+        "model_name",
         "base_channels", "channel_mults", "time_dim", "context_dim", "n_prompt_tokens",
         "attn_depth", "heads", "dim_head", "dropout", "res_blocks_per_level", "attn_levels",
-        "context_layernorm", "use_attn_in_up", "timesteps", "beta_start", "beta_end",
+        "context_layernorm", "use_attn_in_up",
+        "dit_hidden_size", "dit_depth", "dit_heads", "dit_dim_head", "dit_mlp_ratio",
+        "dit_dropout", "dit_max_seq_len", "dit_use_conv_stem", "dit_prompt_attn_depth",
+        "timesteps", "beta_start", "beta_end",
     ]
 
     # Parser defaults make it hard to tell whether a field was explicitly provided,
@@ -511,23 +516,41 @@ def main():
         if len(users_to_plot) < len(users_to_plot_raw):
             log_info(f"[PLOT USERS] requested={users_to_plot_raw}, valid={users_to_plot} (K={k})")
 
-    net = RSRPConditionalUNet1D(
-        in_channels=in_channels,
-        prompt_dim=prompt_dim,
-        base_channels=args.base_channels,
-        channel_mults=tuple(args.channel_mults),
-        time_dim=args.time_dim,
-        context_dim=args.context_dim,
-        n_prompt_tokens=args.n_prompt_tokens,
-        attn_depth=args.attn_depth,
-        heads=args.heads,
-        dim_head=args.dim_head,
-        dropout=args.dropout,
-        res_blocks_per_level=args.res_blocks_per_level,
-        attn_levels=args.attn_levels if isinstance(args.attn_levels, str) else tuple(args.attn_levels),
-        context_layernorm=args.context_layernorm,
-        use_attn_in_up=args.use_attn_in_up,
-    )
+    if getattr(args, "model_name", "unet") == "dit":
+        net = RSRPConditionalDiT1D(
+            in_channels=in_channels,
+            prompt_dim=prompt_dim,
+            hidden_size=args.dit_hidden_size,
+            depth=args.dit_depth,
+            heads=args.dit_heads,
+            dim_head=args.dit_dim_head,
+            mlp_ratio=args.dit_mlp_ratio,
+            dropout=args.dit_dropout,
+            time_dim=args.time_dim,
+            context_dim=args.context_dim,
+            max_seq_len=max(int(args.dit_max_seq_len), int(m)),
+            use_conv_stem=args.dit_use_conv_stem,
+            prompt_attn_depth=args.dit_prompt_attn_depth,
+            context_layernorm=args.context_layernorm,
+        )
+    else:
+        net = RSRPConditionalUNet1D(
+            in_channels=in_channels,
+            prompt_dim=prompt_dim,
+            base_channels=args.base_channels,
+            channel_mults=tuple(args.channel_mults),
+            time_dim=args.time_dim,
+            context_dim=args.context_dim,
+            n_prompt_tokens=args.n_prompt_tokens,
+            attn_depth=args.attn_depth,
+            heads=args.heads,
+            dim_head=args.dim_head,
+            dropout=args.dropout,
+            res_blocks_per_level=args.res_blocks_per_level,
+            attn_levels=args.attn_levels if isinstance(args.attn_levels, str) else tuple(args.attn_levels),
+            context_layernorm=args.context_layernorm,
+            use_attn_in_up=args.use_attn_in_up,
+        )
     ddpm = RSRPConditionalDDPM(net, timesteps=args.timesteps, beta_start=args.beta_start, beta_end=args.beta_end).to(device)
 
     try:

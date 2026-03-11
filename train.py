@@ -146,7 +146,7 @@ def merge_cfg(args):
         "epochs": 100, "lr": 1e-4, "weight_decay": 1e-4, "grad_clip": 1.0,
         "amp": True, "seed": 42, "save_every": 50, "dist_url": "env://",
         "enable_dataset_cache": True, "dataset_cache_root": None, "enable_output_keying": True,
-        "print_model_summary": False, "show_tqdm": True,
+        "print_model_summary": True, "show_tqdm": True,
         "sinr_loss_weight": 0.0, "sinr_objective": "sum_rate", "sinr_softmin_tau": 0.2,
     }
     for k, v in defaults.items():
