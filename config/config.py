@@ -15,7 +15,7 @@ class Config:
         self.channel_threshold = 1e-8
         self.DFT_codebook_size = 64
         self.DFT_select_codebook_size = 32
-        self.target_snr = 20
+        self.target_snr = None
         self.bs_total_power = 1.0
         self.num_groups = 10240
         self.users_per_group = 1
@@ -57,8 +57,8 @@ class Config:
         self.resume = None
 
         # auxiliary SINR-aligned training loss
-        self.sinr_loss_weight = 0.0
-        self.sinr_objective = "sum_rate"   # "sum_rate" or "min_sinr"
+        self.sinr_loss_weight = 0.01
+        self.sinr_objective = "min_sinr"   # "sum_rate" or "min_sinr"
         self.sinr_softmin_tau = 0.2
 
         # runtime / distributed

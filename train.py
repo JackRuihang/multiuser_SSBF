@@ -19,7 +19,7 @@ from tqdm.auto import tqdm
 
 from config.config import Config
 from config.logging_config import setup_logging, log_info
-from dataset.dataset import BeamformingDataset, run_debug_analyses
+from dataset.dataset import BeamformingDataset, run_debug_analyses, log_dataset_sinr_summary
 from models.rsrp_cond_ddpm import RSRPConditionalUNet1D, RSRPConditionalDDPM
 
 
@@ -187,6 +187,12 @@ def build_or_load_dataset(args, rank):
     cache_pt = cache_root / f"{args.scenario}_{key}" / "dataset.pt"
     dist_on = dist.is_available() and dist.is_initialized()
 
+    if rank == 0:
+        log_info(f"[CACHE] dataset_key={key}")
+        log_info(f"[CACHE] dataset_cache_root={cache_root}")
+        log_info(f"[CACHE] dataset_cache_path={cache_pt}")
+        log_info(f"[CACHE] dataset_cache_exists={cache_pt.exists()}")
+
     if dist_on:
         if rank == 0 and (not cache_pt.exists()):
             ds = BeamformingDataset(scenario=args.scenario, args=args, global_rank=rank)
@@ -217,6 +223,7 @@ def build_or_load_dataset(args, rank):
         dist.barrier()
         obj = torch.load(cache_pt, map_location="cpu", weights_only=False)
         if ("H_group" in obj) and ("W_group" in obj):
+            log_dataset_sinr_summary(obj["H_group"], obj["W_group"], obj["sigma2"], args.bs_total_power, global_rank=rank, prefix="[CACHE SINR]")
             run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=rank)
         elif getattr(args, "debug", False) and (rank == 0):
             log_info("[CACHE DEBUG] cache missing H_group/W_group, skip debug analyses.")
@@ -227,12 +234,14 @@ def build_or_load_dataset(args, rank):
         if rank == 0:
             log_info(f"[CACHE] loaded dataset from {cache_pt}")
         if ("H_group" in obj) and ("W_group" in obj):
+            log_dataset_sinr_summary(obj["H_group"], obj["W_group"], obj["sigma2"], args.bs_total_power, global_rank=rank, prefix="[CACHE SINR]")
             run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=rank)
         elif getattr(args, "debug", False) and (rank == 0):
             log_info("[CACHE DEBUG] cache missing H_group/W_group, skip debug analyses.")
         return CachedBeamformingDataset(obj["power_measurements"], obj["w_fft_real"], obj["w_fft_imag"], obj["t_star"], obj["sigma2"], obj["user_idx"], H_group=obj.get("H_group", None))
 
     ds = BeamformingDataset(scenario=args.scenario, args=args, global_rank=rank)
+    log_dataset_sinr_summary(ds.H_group, ds.W_group, ds.sigma2, args.bs_total_power, global_rank=rank, prefix="[BUILD SINR]")
     if args.enable_dataset_cache and rank == 0:
         cache_pt.parent.mkdir(parents=True, exist_ok=True)
         torch.save({

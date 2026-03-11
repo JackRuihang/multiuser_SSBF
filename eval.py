@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 
 from config.config import Config
 from config.logging_config import setup_logging, log_info
-from dataset.dataset import BeamformingDataset, run_debug_analyses
+from dataset.dataset import BeamformingDataset, run_debug_analyses, log_dataset_sinr_summary
 from models.rsrp_cond_ddpm import RSRPConditionalUNet1D, RSRPConditionalDDPM, DDPMSampler, DDIMSampler
 
 
@@ -103,6 +103,7 @@ def build_or_load_dataset(args):
         obj = torch.load(cache_pt, map_location="cpu", weights_only=False)
         log_info(f"[EVAL CACHE] loaded dataset from {cache_pt}")
         if ("H_group" in obj) and ("W_group" in obj):
+            log_dataset_sinr_summary(obj["H_group"], obj["W_group"], obj["sigma2"], args.bs_total_power, global_rank=0, prefix="[EVAL CACHE SINR]")
             run_debug_analyses(obj["H_group"], obj["W_group"], obj["sigma2"], args, global_rank=0)
         elif getattr(args, "debug", False):
             log_info("[EVAL DEBUG] cache missing H_group/W_group, skip debug analyses.")
@@ -110,6 +111,7 @@ def build_or_load_dataset(args):
 
     log_info("[EVAL CACHE] miss -> build BeamformingDataset")
     ds = BeamformingDataset(scenario=args.scenario, args=args, global_rank=0)
+    log_dataset_sinr_summary(ds.H_group, ds.W_group, ds.sigma2, args.bs_total_power, global_rank=0, prefix="[EVAL BUILD SINR]")
     return CachedBeamformingDataset(ds.power_measurements, ds.w_fft_real, ds.w_fft_imag, ds.t_star, ds.sigma2, ds.user_idx, H_group=ds.H_group)
 
 

@@ -520,11 +520,11 @@ def plot_beam_pattern_polar_compare(
         eps = 1e-12
         bp1_db = 20 * np.log10(bp1 + eps)
         bp2_db = 20 * np.log10(bp2 + eps)
-        # bp1_db -= np.max(bp1_db)  # disabled: keep raw dB for inspection
-        # bp2_db -= np.max(bp2_db)  # disabled: keep raw dB for inspection
+        bp1_db -= np.max(bp1_db)
+        bp2_db -= np.max(bp2_db)
 
-        # bp1_db = np.maximum(bp1_db, db_floor)  # disabled: no floor clipping
-        # bp2_db = np.maximum(bp2_db, db_floor)  # disabled: no floor clipping
+        bp1_db = np.maximum(bp1_db, db_floor)
+        bp2_db = np.maximum(bp2_db, db_floor)
 
         ax.plot(theta_rad, bp1_db, linewidth=2, label="MRT")
         ax.plot(theta_rad, bp2_db, linewidth=2, linestyle="--", label="SINR-opt")
@@ -534,7 +534,7 @@ def plot_beam_pattern_polar_compare(
         ax.set_theta_zero_location('N')
         ax.set_theta_direction('anticlockwise')
 
-        # ax.set_rlim(db_floor, 0)  # disabled for raw-view
+        ax.set_rlim(db_floor, 0)
         ax.grid(True, alpha=0.6)
 
         ax.set_xticks(np.linspace(-np.pi/2, np.pi/2, 7))
@@ -564,6 +564,118 @@ def plot_beam_pattern_polar_compare(
         log_info(f"[Saved] {out_path}", global_rank=global_rank)
 
     return fig, axes
+
+def plot_beam_pattern_super_figure(
+    H,
+    W_mrt,
+    W_sinr,
+    cfg=None,
+    sample_idx=0,
+    users_to_plot=None,
+    theta_deg=None,
+    db_floor=-40,
+    save=True,
+    global_rank=0
+):
+    """
+    Super debug figure with 4 columns per user row:
+      [MRT vs SINR overlay | SINR only | MRT only | channel coupling heatmap]
+    H:      (K, M) for one group
+    W_mrt:  (U, M) for one group
+    W_sinr: (U, M) for one group
+    """
+    assert H.ndim == 2 and W_mrt.ndim == 2 and W_sinr.ndim == 2, "H/W should be 2D"
+    K, M = H.shape
+    U, M2 = W_mrt.shape
+    assert M == M2 and W_sinr.shape == (U, M), "shape mismatch among H/W"
+
+    if users_to_plot is None:
+        users_to_plot = list(range(min(4, U)))
+    else:
+        users_to_plot = list(users_to_plot)
+
+    if theta_deg is None:
+        theta_deg = np.linspace(-90, 90, 361)
+    theta_rad = np.deg2rad(theta_deg)
+
+    d_lambda = float(getattr(cfg, "bs_antenna_spacing", 0.5))
+    n = np.arange(M).reshape(-1, 1)
+    array_response = np.exp(1j * 2 * np.pi * d_lambda * n * np.sin(np.deg2rad(theta_deg)))
+
+    snr_db = getattr(cfg, "target_snr", None)
+    snr_tag = f"snr{int(round(snr_db))}dB" if snr_db is not None else "noiseless"
+
+    eps = 1e-12
+
+    Hn = H / (np.linalg.norm(H, axis=1, keepdims=True) + eps)
+    C = np.abs(Hn @ Hn.conj().T)
+    np.fill_diagonal(C, 1.0)
+
+    nrows = len(users_to_plot)
+    fig = plt.figure(figsize=(22, 5.2 * nrows))
+    gs = fig.add_gridspec(nrows=nrows, ncols=4, wspace=0.32, hspace=0.45)
+
+    for r, u in enumerate(users_to_plot):
+        w_mrt = W_mrt[u, :].reshape(1, -1)
+        w_sinr = W_sinr[u, :].reshape(1, -1)
+
+        bp_mrt = np.abs((w_mrt @ array_response).flatten())
+        bp_sinr = np.abs((w_sinr @ array_response).flatten())
+
+        bp_mrt_db = 20 * np.log10(bp_mrt + eps)
+        bp_sinr_db = 20 * np.log10(bp_sinr + eps)
+        bp_mrt_db -= np.max(bp_mrt_db)
+        bp_sinr_db -= np.max(bp_sinr_db)
+        bp_mrt_db = np.maximum(bp_mrt_db, db_floor)
+        bp_sinr_db = np.maximum(bp_sinr_db, db_floor)
+
+        # col 1: overlay
+        ax0 = fig.add_subplot(gs[r, 0], projection='polar')
+        ax0.plot(theta_rad, bp_sinr_db, linewidth=2, linestyle='--', label='SINR-opt')
+        ax0.plot(theta_rad, bp_mrt_db, linewidth=2, label='MRT')
+        ax0.set_title(f"User {u} overlay")
+        ax0.set_thetamin(-90); ax0.set_thetamax(90)
+        ax0.set_theta_zero_location('N'); ax0.set_theta_direction('anticlockwise')
+        ax0.set_rlim(db_floor, 0); ax0.grid(True, alpha=0.6)
+        ax0.legend(loc='lower left', bbox_to_anchor=(0.0, -0.15), fontsize=9, frameon=False)
+
+        # col 2: SINR only
+        ax1 = fig.add_subplot(gs[r, 1], projection='polar')
+        ax1.plot(theta_rad, bp_sinr_db, linewidth=2, linestyle='--', label='SINR-opt', color='tab:orange')
+        ax1.set_title(f"User {u} SINR-opt")
+        ax1.set_thetamin(-90); ax1.set_thetamax(90)
+        ax1.set_theta_zero_location('N'); ax1.set_theta_direction('anticlockwise')
+        ax1.set_rlim(db_floor, 0); ax1.grid(True, alpha=0.6)
+
+        # col 3: MRT only
+        ax2 = fig.add_subplot(gs[r, 2], projection='polar')
+        ax2.plot(theta_rad, bp_mrt_db, linewidth=2, label='MRT', color='tab:blue')
+        ax2.set_title(f"User {u} MRT")
+        ax2.set_thetamin(-90); ax2.set_thetamax(90)
+        ax2.set_theta_zero_location('N'); ax2.set_theta_direction('anticlockwise')
+        ax2.set_rlim(db_floor, 0); ax2.grid(True, alpha=0.6)
+
+        # col 4: channel coupling (repeat each row as requested)
+        ax3 = fig.add_subplot(gs[r, 3])
+        im = ax3.imshow(C, aspect='auto')
+        ax3.set_title(f"Group coupling | User {u} row")
+        ax3.set_xlabel('User j')
+        ax3.set_ylabel('User i')
+        fig.colorbar(im, ax=ax3, fraction=0.046, pad=0.04)
+
+    fig.suptitle(f"{getattr(cfg, 'scenario', 'scenario')} | group={sample_idx} | {snr_tag}", fontsize=14)
+
+    if save:
+        folder = getattr(cfg, "folder_name", ".")
+        scenario = getattr(cfg, "scenario", "scenario")
+        out_dir = os.path.join(folder, scenario, "debug_beam_super", snr_tag)
+        os.makedirs(out_dir, exist_ok=True)
+        filename = f"{scenario}_{snr_tag}_group-{sample_idx:04d}_super.png"
+        out_path = os.path.join(out_dir, filename)
+        plt.savefig(out_path, dpi=200, bbox_inches="tight")
+        log_info(f"[Saved] {out_path}", global_rank=global_rank)
+
+    return fig
 
 def channel_coupling_analysis(H, eps=1e-12, sample_idx=0, plot=False, verbose=True, save=False, cfg=None, global_rank=0):
     """

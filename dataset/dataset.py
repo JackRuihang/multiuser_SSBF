@@ -100,6 +100,115 @@ def make_mrt_equal_power(H_group, P_total, eps=1e-30):
     W_mrt = np.sqrt(P_total / K) * U
     return W_mrt
 
+
+def _summarize_numeric_array(x):
+    x = np.asarray(x, dtype=np.float64).reshape(-1)
+    if x.size == 0:
+        return None
+    return {
+        "min": float(np.min(x)),
+        "median": float(np.median(x)),
+        "mean": float(np.mean(x)),
+        "p90": float(np.quantile(x, 0.9)),
+        "p99": float(np.quantile(x, 0.99)),
+        "max": float(np.max(x)),
+    }
+
+
+def _fmt_linear_db_stats(stats, unit=""):
+    if stats is None:
+        return "n/a"
+    suf = unit or ""
+    return (
+        f"min/med/mean/p90/p99/max="
+        f"{stats['min']:.4g}{suf}({10*np.log10(stats['min'] + 1e-30):.2f}dB)/"
+        f"{stats['median']:.4g}{suf}({10*np.log10(stats['median'] + 1e-30):.2f}dB)/"
+        f"{stats['mean']:.4g}{suf}({10*np.log10(stats['mean'] + 1e-30):.2f}dB)/"
+        f"{stats['p90']:.4g}{suf}({10*np.log10(stats['p90'] + 1e-30):.2f}dB)/"
+        f"{stats['p99']:.4g}{suf}({10*np.log10(stats['p99'] + 1e-30):.2f}dB)/"
+        f"{stats['max']:.4g}{suf}({10*np.log10(stats['max'] + 1e-30):.2f}dB)"
+    )
+
+
+def _compute_dataset_sinr_summary(H_group, W_group, sigma2, P_total, global_rank=0, prefix="[DATASET SINR]"):
+    if H_group is None or W_group is None or sigma2 is None:
+        log_info(f"{prefix} skip: missing H_group/W_group/sigma2.", global_rank=global_rank)
+        return {}
+
+    H_group = np.asarray(H_group)
+    W_group = np.asarray(W_group)
+    sigma2 = np.asarray(sigma2, dtype=np.float64).reshape(-1)
+    if H_group.ndim != 3 or W_group.ndim != 3:
+        log_info(f"{prefix} skip: expected H_group/W_group with shape (G,K,M), got H={H_group.shape}, W={W_group.shape}.", global_rank=global_rank)
+        return {}
+    if H_group.shape != W_group.shape:
+        log_info(f"{prefix} skip: shape mismatch H={H_group.shape}, W={W_group.shape}.", global_rank=global_rank)
+        return {}
+    if sigma2.size not in (1, H_group.shape[0]):
+        log_info(f"{prefix} skip: sigma2 shape incompatible with groups, sigma2={sigma2.shape}, G={H_group.shape[0]}.", global_rank=global_rank)
+        return {}
+
+    G = H_group.shape[0]
+    if sigma2.size == 1:
+        sigma2 = np.full((G,), float(sigma2.item()), dtype=np.float64)
+
+    P_total = float(P_total)
+    power = np.sum(np.abs(W_group) ** 2, axis=(1, 2), dtype=np.float64)
+    scale = np.ones((G,), dtype=np.float64)
+    valid = power > 1e-30
+    scale[valid] = np.sqrt(P_total / power[valid])
+    Wn = W_group * scale[:, None, None]
+
+    Gmat = np.einsum('gkm,gjm->gkj', np.conj(H_group), Wn)
+    Pmat = np.abs(Gmat) ** 2
+    desired = np.diagonal(Pmat, axis1=1, axis2=2)
+    interference = np.sum(Pmat, axis=2) - desired
+    sinr_user = desired / (interference + sigma2[:, None] + 1e-30)
+    sinr_min = np.min(sinr_user, axis=1)
+    sinr_med = np.median(sinr_user, axis=1)
+    sinr_mean = np.mean(sinr_user, axis=1)
+    sum_rate = np.sum(np.log2(1.0 + sinr_user), axis=1)
+    user_count = H_group.shape[1]
+
+    summary = {
+        "n_groups": int(G),
+        "users_per_group": int(user_count),
+        "sigma2": _summarize_numeric_array(sigma2),
+        "desired": _summarize_numeric_array(desired.reshape(-1)),
+        "interference": _summarize_numeric_array(interference.reshape(-1)),
+        "sinr_user": _summarize_numeric_array(sinr_user.reshape(-1)),
+        "sinr_group_min": _summarize_numeric_array(sinr_min),
+        "sinr_group_med": _summarize_numeric_array(sinr_med),
+        "sinr_group_mean": _summarize_numeric_array(sinr_mean),
+        "sum_rate": _summarize_numeric_array(sum_rate),
+    }
+
+    log_info(f"{prefix} groups={G}, users_per_group={user_count}, total_power={P_total:.4g}", global_rank=global_rank)
+    log_info(f"{prefix} sigma2: {_fmt_linear_db_stats(summary['sigma2'])}", global_rank=global_rank)
+    log_info(f"{prefix} desired per-user power: {_fmt_linear_db_stats(summary['desired'])}", global_rank=global_rank)
+    log_info(f"{prefix} interference per-user power: {_fmt_linear_db_stats(summary['interference'])}", global_rank=global_rank)
+    log_info(f"{prefix} per-user SINR: {_fmt_linear_db_stats(summary['sinr_user'])}", global_rank=global_rank)
+    log_info(f"{prefix} per-group min SINR: {_fmt_linear_db_stats(summary['sinr_group_min'])}", global_rank=global_rank)
+    log_info(f"{prefix} per-group median SINR: {_fmt_linear_db_stats(summary['sinr_group_med'])}", global_rank=global_rank)
+    log_info(f"{prefix} per-group mean SINR: {_fmt_linear_db_stats(summary['sinr_group_mean'])}", global_rank=global_rank)
+    sr = summary['sum_rate']
+    log_info(
+        f"{prefix} per-group sum-rate: min/med/mean/p90/p99/max="
+        f"{sr['min']:.4f}/{sr['median']:.4f}/{sr['mean']:.4f}/{sr['p90']:.4f}/{sr['p99']:.4f}/{sr['max']:.4f}",
+        global_rank=global_rank,
+    )
+    return summary
+
+
+def log_dataset_sinr_summary(H_group, W_group, sigma2, P_total, global_rank=0, prefix="[DATASET SINR]"):
+    summary = _compute_dataset_sinr_summary(H_group, W_group, sigma2, P_total, global_rank=global_rank, prefix=f"{prefix}[LABEL]")
+    if H_group is None:
+        return {"label": summary}
+    W_mrt = make_mrt_equal_power(np.asarray(H_group), float(P_total)).astype(np.complex64)
+    mrt_summary = _compute_dataset_sinr_summary(H_group, W_mrt, sigma2, P_total, global_rank=global_rank, prefix=f"{prefix}[MRT]")
+    return {"label": summary, "mrt": mrt_summary}
+
+
 def run_debug_analyses(H_group, W_group, sigma2, args, global_rank=0):
     if not getattr(args, "debug", False):
         return

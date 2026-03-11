@@ -19,6 +19,7 @@ from dataset.util import dft_codebook_generation, generate_probing_matrix
 from dataset.nonconvex_solver import (
     MaxMinSINRSOCP_DPP_A,
     maxmin_sinr_socp_one_group,
+    solve_and_validate_one_group,
     channel_coupling_analysis,
 )
 
@@ -43,7 +44,7 @@ def normalize_total_power(W, P_total=1.0, eps=1e-12):
     return W * np.sqrt(P_total / p)
 
 
-def compute_sinr_stats(H, W, sigma2=0.0, eps=1e-12):
+def compute_sinr_stats(H, W, sigma2=0.0, eps=1e-30):
     G = H.conj() @ W.T
     Pmat = np.abs(G) ** 2
     desired = np.diag(Pmat)
@@ -52,7 +53,10 @@ def compute_sinr_stats(H, W, sigma2=0.0, eps=1e-12):
     return {
         "sinr_user_db": (10 * np.log10(sinr + eps)).tolist(),
         "sinr_min_db": float(10 * np.log10(np.min(sinr) + eps)),
+        "sinr_mean_db": float(10 * np.log10(np.mean(sinr) + eps)),
         "sum_rate": float(np.sum(np.log2(1.0 + sinr))),
+        "desired_mean": float(np.mean(desired)),
+        "interf_mean": float(np.mean(interf)),
     }
 
 
@@ -122,6 +126,24 @@ def stat_or_none(x):
     }
 
 
+def angle_alignment_stats(H_true, H_est, eps=1e-12):
+    Ht = np.asarray(H_true, dtype=np.complex128)
+    He = np.asarray(H_est, dtype=np.complex128)
+    num = np.abs(np.sum(np.conj(Ht) * He, axis=1))
+    den = np.linalg.norm(Ht, axis=1) * np.linalg.norm(He, axis=1)
+    cos_sim = num / np.maximum(den, eps)
+    cos_sim = np.clip(cos_sim, 0.0, 1.0)
+    angle_deg = np.rad2deg(np.arccos(cos_sim))
+    return {
+        "cos_sim_mean": float(np.mean(cos_sim)),
+        "cos_sim_min": float(np.min(cos_sim)),
+        "cos_sim_user": cos_sim.tolist(),
+        "angle_deg_mean": float(np.mean(angle_deg)),
+        "angle_deg_max": float(np.max(angle_deg)),
+        "angle_deg_user": angle_deg.tolist(),
+    }
+
+
 def parse_steps(s):
     if s is None or str(s).strip() == "":
         return []
@@ -186,14 +208,25 @@ def sample_with_trace(ddpm, rsrp_prompt, out_shape, num_inference_steps, save_st
     return traces
 
 
-def plot_timeline_super(sample_name, H, W_t_dict, W_single, W_soc, W_opt, W_mrt, save_path, users_to_plot=None, d_lambda=0.5, db_floor=-40):
+def _append_line(path, line):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(str(line) + "\n")
+
+
+def _log_line(line, run_log_path=None):
+    print(line, flush=True)
+    if run_log_path is not None:
+        _append_line(run_log_path, line)
+
+
+def plot_timeline_super(sample_name, H, W_t_dict, W_soc, W_opt, W_mrt, save_path, users_to_plot=None, d_lambda=0.5, db_floor=-40):
     K = H.shape[0]
     if users_to_plot is None:
         users_to_plot = list(range(min(4, K)))
     users_to_plot = [u for u in users_to_plot if 0 <= u < K]
 
     steps = sorted(list(W_t_dict.keys()), reverse=True)
-    cols = len(steps) + 5  # + single + soc + opt + mrt + coupling/sinr panel
+    cols = len(steps) + 4  # + soc + opt + mrt + coupling panel
     rows = len(users_to_plot)
     theta_deg = np.linspace(-90, 90, 361)
     theta_rad = np.deg2rad(theta_deg)
@@ -214,9 +247,9 @@ def plot_timeline_super(sample_name, H, W_t_dict, W_single, W_soc, W_opt, W_mrt,
             ax.set_theta_zero_location("N"); ax.set_theta_direction("anticlockwise")
             ax.set_rlim(db_floor, 0); ax.grid(True, alpha=0.45)
 
-        labels = ["Single", "SOC", "W_sinr", "MRT"]
-        mats = [W_single, W_soc, W_opt, W_mrt]
-        colors = ["tab:cyan", "tab:green", "tab:red", "tab:orange"]
+        labels = ["SOC", "W_sinr", "MRT"]
+        mats = [W_soc, W_opt, W_mrt]
+        colors = ["tab:green", "tab:red", "tab:orange"]
         for j, (lb, mat, col) in enumerate(zip(labels, mats, colors)):
             ax = fig.add_subplot(gs[r, len(steps) + j], projection="polar")
             _, bp = beam_pattern_db_nonconvex_style(mat[u], d_lambda=d_lambda, theta_deg=theta_deg, db_floor=db_floor)
@@ -226,7 +259,7 @@ def plot_timeline_super(sample_name, H, W_t_dict, W_single, W_soc, W_opt, W_mrt,
             ax.set_theta_zero_location("N"); ax.set_theta_direction("anticlockwise")
             ax.set_rlim(db_floor, 0); ax.grid(True, alpha=0.45)
 
-        axc = fig.add_subplot(gs[r, len(steps) + 4])
+        axc = fig.add_subplot(gs[r, len(steps) + 3])
         im = axc.imshow(coupling, aspect="auto")
         axc.set_title("Channel coupling")
         axc.set_xlabel("user j")
@@ -258,6 +291,8 @@ def main():
     ap.add_argument("--debug_save_first_n", type=int, default=8)
     ap.add_argument("--debug_trace_steps", type=str, default="1000,800,600,400,200,0")
     ap.add_argument("--users_to_plot", type=str, default="0,1,2,3")
+    ap.add_argument("--opt_sanity_check_first_n", type=int, default=20)
+    ap.add_argument("--opt_sanity_tol", type=float, default=0.9)
     args = ap.parse_args()
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -277,35 +312,6 @@ def main():
 
     ddpm_s, a_s = build_single_model(args.single_ckpt, device)
 
-    ck_m = torch.load(args.multi_ckpt, map_location="cpu", weights_only=False)
-    a_m = ck_m["args"]
-    key = dataset_cache_key(a_m)
-    cache_pt = Path(args.dataset_cache_root) / f"{a_m['scenario']}_{key}" / "dataset.pt"
-    if not cache_pt.exists():
-        raise FileNotFoundError(f"multi cache not found: {cache_pt}")
-
-    obj = torch.load(cache_pt, map_location="cpu", weights_only=False)
-    H_group = obj["H_group"]
-    W_opt = obj["W_group"]
-
-    split_obj = json.loads(Path(args.split_indices_path).read_text())
-    split_all = split_obj[f"{args.split}_indices"]
-    split_idx = split_all[args.shard_id::args.num_shards]
-
-    print(
-        f"[S2M] rank={rank} local_rank={os.environ.get('LOCAL_RANK','0')} shard={args.shard_id}/{args.num_shards} "
-        f"device={device} split={args.split} local_groups={len(split_idx)} global_groups={len(split_all)}",
-        flush=True,
-    )
-
-    K = int(a_m["users_per_group"])
-    M = int(a_m["bs_antenna_num"])
-    P_total = float(a_m.get("bs_total_power", 1.0))
-    d_lambda = float(a_m.get("bs_antenna_spacing", 0.5))
-    users_to_plot = [int(x.strip()) for x in str(args.users_to_plot).split(",") if x.strip()]
-    trace_steps = parse_steps(args.debug_trace_steps)
-    solver = MaxMinSINRSOCP_DPP_A(K, M, solver="CLARABEL", verbose=False)
-
     run_s = Path(args.single_ckpt).parent.name
     run_m = Path(args.multi_ckpt).parent.name
     base_key = (
@@ -321,16 +327,58 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     debug_dir = out / "debug_samples"
     debug_dir.mkdir(parents=True, exist_ok=True)
+    run_log_path = out / "run.log"
+    run_log_path.write_text("", encoding="utf-8")
+
+    ck_m = torch.load(args.multi_ckpt, map_location="cpu", weights_only=False)
+    a_m = ck_m["args"]
+    key = dataset_cache_key(a_m)
+
+    cache_pt = Path(args.dataset_cache_root) / f"{a_m['scenario']}_{key}" / "dataset.pt"
+    _log_line(f"[S2M][CACHE] dataset_key={key}", run_log_path)
+    _log_line(f"[S2M][CACHE] dataset_cache_root={args.dataset_cache_root}", run_log_path)
+    _log_line(f"[S2M][CACHE] dataset_cache_path={cache_pt}", run_log_path)
+    _log_line(f"[S2M][CACHE] dataset_cache_exists={cache_pt.exists()}", run_log_path)
+    if not cache_pt.exists():
+        raise FileNotFoundError(f"multi cache not found: {cache_pt}")
+
+    obj = torch.load(cache_pt, map_location="cpu", weights_only=False)
+    H_group = obj["H_group"]
+    W_opt = obj["W_group"]
+    t_star_ref = obj.get("t_star", None)
+    _log_line("[S2M][CACHE] has_t_star=%s" % (t_star_ref is not None), run_log_path)
+    _log_line("[S2M][SANITY] check_first_n=%d tol=%.3f" % (int(args.opt_sanity_check_first_n), float(args.opt_sanity_tol)), run_log_path)
+
+    split_obj = json.loads(Path(args.split_indices_path).read_text())
+    split_all = split_obj[f"{args.split}_indices"]
+    split_idx = split_all[args.shard_id::args.num_shards]
+
+    _log_line(
+        f"[S2M] rank={rank} local_rank={os.environ.get('LOCAL_RANK','0')} shard={args.shard_id}/{args.num_shards} "
+        f"device={device} split={args.split} local_groups={len(split_idx)} global_groups={len(split_all)}",
+        run_log_path,
+    )
+
+    K = int(a_m["users_per_group"])
+    M = int(a_m["bs_antenna_num"])
+    P_total = float(a_m.get("bs_total_power", 1.0))
+    d_lambda = float(a_m.get("bs_antenna_spacing", 0.5))
+    users_to_plot = [int(x.strip()) for x in str(args.users_to_plot).split(",") if x.strip()]
+    trace_steps = parse_steps(args.debug_trace_steps)
+    solver = MaxMinSINRSOCP_DPP_A(K, M, solver="CLARABEL", verbose=False)
+
 
     np.random.seed(args.seed + args.shard_id)
     torch.manual_seed(args.seed + args.shard_id)
 
     recs = []
     n_soc_fail = 0
+    progress_path = out / "progress.log"
+    progress_path.write_text("status=started\n", encoding="utf-8")
 
     for local_n, ds_idx in enumerate(split_idx):
         if local_n % max(1, int(args.log_every)) == 0:
-            print(f"[S2M][shard {args.shard_id:02d}] progress {local_n}/{len(split_idx)}", flush=True)
+            _log_line(f"[S2M][shard {args.shard_id:02d}] progress {local_n}/{len(split_idx)}", run_log_path)
 
         H_true = H_group[ds_idx].astype(np.complex64)
         W_single = np.zeros((K, M), dtype=np.complex64)
@@ -392,62 +440,105 @@ def main():
         _, W_soc_mat = maxmin_sinr_socp_one_group(H_est, P_total, 0.0, solver_obj=solver)
         if W_soc_mat is None:
             n_soc_fail += 1
-            print(f"[S2M][shard {args.shard_id:02d}] SOC failed at ds_idx={int(ds_idx)}", flush=True)
+            _log_line(f"[S2M][shard {args.shard_id:02d}] SOC(H_est) failed at ds_idx={int(ds_idx)}", run_log_path)
+            continue
+        rec_soc_true = solve_and_validate_one_group(
+            H_true,
+            P_total,
+            0.0,
+            MaxMinSINRSOCP_DPP_A(K, M, solver="CLARABEL", verbose=False),
+            rho_max_th=1.0,
+            kappa_th=1e18,
+            sinr_tol=1e-2,
+            do_structure_filter=False,
+        )
+        if rec_soc_true is None:
+            n_soc_fail += 1
+            _log_line(f"[S2M][shard {args.shard_id:02d}] SOC(H_true validate) failed at ds_idx={int(ds_idx)}", run_log_path)
             continue
 
         W_soc = normalize_total_power(W_soc_mat.T.astype(np.complex64), P_total)
-        W_opt_i = normalize_total_power(W_opt[ds_idx].astype(np.complex64), P_total)
+        W_soc_true = normalize_total_power(rec_soc_true["W"].astype(np.complex64), P_total)
+        W_wsinr_ref = normalize_total_power(W_opt[ds_idx].astype(np.complex64), P_total)
         W_mrt = w_mrt_from_h(H_true, P_total=P_total)
 
         st_single = compute_sinr_stats(H_true, W_single, sigma2=0.0)
         st_soc = compute_sinr_stats(H_true, W_soc, sigma2=0.0)
-        st_opt = compute_sinr_stats(H_true, W_opt_i, sigma2=0.0)
+        st_soc_true = compute_sinr_stats(H_true, W_soc_true, sigma2=0.0)
+        st_wsinr_ref = compute_sinr_stats(H_true, W_wsinr_ref, sigma2=0.0)
         st_mrt = compute_sinr_stats(H_true, W_mrt, sigma2=0.0)
+        align = angle_alignment_stats(H_true, H_est)
+        if (t_star_ref is not None) and (local_n < int(args.opt_sanity_check_first_n)):
+            t_ref = float(t_star_ref[ds_idx])
+            opt_lin = 10 ** (float(st_wsinr_ref["sinr_min_db"]) / 10.0)
+            ratio = opt_lin / max(t_ref, 1e-30)
+            if ratio < float(args.opt_sanity_tol):
+                _log_line(
+                    "[S2M][SANITY][WARN] ds_idx=%d opt_lin=%.6e t_star=%.6e ratio=%.6f tol=%.6f wsinr_ref_min_db=%.6f cache=%s" % (
+                        int(ds_idx), opt_lin, t_ref, ratio, float(args.opt_sanity_tol), float(st_wsinr_ref["sinr_min_db"]), str(cache_pt)
+                    ),
+                    run_log_path,
+                )
 
         rec = {
             "ds_idx": int(ds_idx),
             "single_min_db": st_single["sinr_min_db"],
+            "single_mean_db": st_single["sinr_mean_db"],
             "single_sum_rate": st_single["sum_rate"],
             "soc_from_single_min_db": st_soc["sinr_min_db"],
+            "soc_from_single_mean_db": st_soc["sinr_mean_db"],
             "soc_from_single_sum_rate": st_soc["sum_rate"],
-            "opt_min_db": st_opt["sinr_min_db"],
-            "opt_sum_rate": st_opt["sum_rate"],
+            "soc_from_trueH_min_db": st_soc_true["sinr_min_db"],
+            "soc_from_trueH_mean_db": st_soc_true["sinr_mean_db"],
+            "soc_from_trueH_sum_rate": st_soc_true["sum_rate"],
+            "wsinr_ref_min_db": st_wsinr_ref["sinr_min_db"],
+            "wsinr_ref_mean_db": st_wsinr_ref["sinr_mean_db"],
+            "wsinr_ref_sum_rate": st_wsinr_ref["sum_rate"],
             "mrt_min_db": st_mrt["sinr_min_db"],
+            "mrt_mean_db": st_mrt["sinr_mean_db"],
             "mrt_sum_rate": st_mrt["sum_rate"],
-            "gap_soc_to_opt_min_db": st_soc["sinr_min_db"] - st_opt["sinr_min_db"],
+            "h_est_cos_sim_mean": align["cos_sim_mean"],
+            "h_est_cos_sim_min": align["cos_sim_min"],
+            "h_est_angle_deg_mean": align["angle_deg_mean"],
+            "h_est_angle_deg_max": align["angle_deg_max"],
+            "gap_soc_to_wsinr_ref_min_db": st_soc["sinr_min_db"] - st_wsinr_ref["sinr_min_db"],
             "gap_soc_to_mrt_min_db": st_soc["sinr_min_db"] - st_mrt["sinr_min_db"],
+            "gap_soc_to_soc_true_min_db": st_soc["sinr_min_db"] - st_soc_true["sinr_min_db"],
+            "gap_soc_true_to_wsinr_ref_min_db": st_soc_true["sinr_min_db"] - st_wsinr_ref["sinr_min_db"],
         }
         recs.append(rec)
+        with open(progress_path, "a", encoding="utf-8") as f:
+            f.write(
+                "done local=%d/%d ds_idx=%d single_min_db=%.3f soc_hest_min_db=%.3f soc_htrue_min_db=%.3f mrt_min_db=%.3f wsinr_ref_min_db=%.3f align_cos=%.4f\n" % (
+                    local_n + 1,
+                    len(split_idx),
+                    int(ds_idx),
+                    float(st_single["sinr_min_db"]),
+                    float(st_soc["sinr_min_db"]),
+                    float(st_soc_true["sinr_min_db"]),
+                    float(st_mrt["sinr_min_db"]),
+                    float(st_wsinr_ref["sinr_min_db"]),
+                    float(align["cos_sim_mean"]),
+                )
+            )
 
-        print(
+        _log_line(
             f"[S2M][shard {args.shard_id:02d}] ds_idx={int(ds_idx)} "
-            f"single={st_single['sinr_min_db']:.3f}dB soc={st_soc['sinr_min_db']:.3f}dB "
-            f"mrt={st_mrt['sinr_min_db']:.3f}dB opt={st_opt['sinr_min_db']:.3f}dB",
-            flush=True,
+            f"single={st_single['sinr_min_db']:.3f}dB soc(Hest)={st_soc['sinr_min_db']:.3f}dB "
+            f"soc(Htrue)={st_soc_true['sinr_min_db']:.3f}dB mrt={st_mrt['sinr_min_db']:.3f}dB "
+            f"wsinr_ref={st_wsinr_ref['sinr_min_db']:.3f}dB align_cos={align['cos_sim_mean']:.4f}",
+            run_log_path,
         )
 
         if debug_this:
             sample_name = f"split-{args.split}_local{local_n:03d}_ds{int(ds_idx):05d}"
-            np.savez_compressed(
-                debug_dir / f"{sample_name}_artifacts.npz",
-                H_true=H_true,
-                H_est=H_est,
-                W_single=W_single,
-                W_soc=W_soc,
-                W_opt=W_opt_i,
-                W_mrt=W_mrt,
-                stats=json.dumps(rec),
-            )
             if len(W_trace_dict) > 0:
-                for t, w_t in W_trace_dict.items():
-                    np.savez_compressed(debug_dir / f"{sample_name}_wt_t{int(t):04d}.npz", W_t=w_t)
                 plot_timeline_super(
                     sample_name=sample_name,
                     H=H_true,
                     W_t_dict=W_trace_dict,
-                    W_single=W_single,
                     W_soc=W_soc,
-                    W_opt=W_opt_i,
+                    W_opt=W_wsinr_ref,
                     W_mrt=W_mrt,
                     save_path=str(debug_dir / f"{sample_name}_timeline_super.png"),
                     users_to_plot=users_to_plot,
@@ -461,18 +552,21 @@ def main():
     # per-sample human-readable compare table (one file per shard)
     recs_sorted = sorted(recs, key=lambda x: int(x.get("ds_idx", -1)))
     txt_lines = [
-        "ds_idx | single(dB) | soc(dB) | mrt(dB) | wsinr(dB) | soc-opt(dB) | soc-mrt(dB)"
+        "ds_idx | single(dB) | soc(Hest)(dB) | soc(Htrue)(dB) | mrt(dB) | wsinr_ref(dB) | soc-wsinr(dB) | soc-mrt(dB) | align_cos"
     ]
     for r in recs_sorted:
         txt_lines.append(
-            f"{int(r['ds_idx']):5d} | {r['single_min_db']:9.3f} | {r['soc_from_single_min_db']:7.3f} | {r['mrt_min_db']:7.3f} | "
-            f"{r['opt_min_db']:9.3f} | {r['gap_soc_to_opt_min_db']:11.3f} | {r['gap_soc_to_mrt_min_db']:11.3f}"
+            f"{int(r['ds_idx']):5d} | {r['single_min_db']:9.3f} | {r['soc_from_single_min_db']:13.3f} | {r['soc_from_trueH_min_db']:14.3f} | {r['mrt_min_db']:7.3f} | "
+            f"{r['wsinr_ref_min_db']:13.3f} | {r['gap_soc_to_wsinr_ref_min_db']:12.3f} | {r['gap_soc_to_mrt_min_db']:11.3f} | {r['h_est_cos_sim_mean']:.4f}"
         )
 
     (out / "single2multi_soc_compare.log").write_text("\n".join(txt_lines) + "\n", encoding="utf-8")
 
-    gap = np.array([r["gap_soc_to_opt_min_db"] for r in recs], dtype=float)
+    gap_wsinr = np.array([r["gap_soc_to_wsinr_ref_min_db"] for r in recs], dtype=float)
     gap_mrt = np.array([r["gap_soc_to_mrt_min_db"] for r in recs], dtype=float)
+    gap_soc_true = np.array([r["gap_soc_to_soc_true_min_db"] for r in recs], dtype=float)
+    align_cos = np.array([r["h_est_cos_sim_mean"] for r in recs], dtype=float)
+    align_ang = np.array([r["h_est_angle_deg_mean"] for r in recs], dtype=float)
     summary = {
         "base_key": base_key,
         "shard_id": int(args.shard_id),
@@ -480,13 +574,25 @@ def main():
         "n_local": int(len(recs)),
         "n_global_target": int(len(split_all)),
         "n_soc_fail": int(n_soc_fail),
-        "gap_soc_to_opt_min_db": stat_or_none(gap),
+        "single_min_db": stat_or_none(np.array([r['single_min_db'] for r in recs], dtype=float)),
+        "soc_from_single_min_db": stat_or_none(np.array([r['soc_from_single_min_db'] for r in recs], dtype=float)),
+        "soc_from_trueH_min_db": stat_or_none(np.array([r['soc_from_trueH_min_db'] for r in recs], dtype=float)),
+        "mrt_min_db": stat_or_none(np.array([r['mrt_min_db'] for r in recs], dtype=float)),
+        "wsinr_ref_min_db": stat_or_none(np.array([r['wsinr_ref_min_db'] for r in recs], dtype=float)),
+        "gap_soc_to_wsinr_ref_min_db": stat_or_none(gap_wsinr),
         "gap_soc_to_mrt_min_db": stat_or_none(gap_mrt),
+        "gap_soc_to_soc_true_min_db": stat_or_none(gap_soc_true),
+        "h_est_cos_sim_mean": stat_or_none(align_cos),
+        "h_est_angle_deg_mean": stat_or_none(align_ang),
+        "single_prompt_target_snr": a_s.get('target_snr', None),
+        "single_prompt_noise_enabled": bool(a_s.get('target_snr', None) is not None),
         "debug_dir": str(debug_dir),
     }
     (out / "single2multi_soc_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
+    with open(progress_path, "a", encoding="utf-8") as f:
+        f.write("status=done n_local=%d soc_fail=%d\n" % (len(recs), n_soc_fail))
 
-    print(f"[DONE] shard={args.shard_id:02d} n_local={len(recs)} soc_fail={n_soc_fail} out={out}", flush=True)
+    _log_line(f"[DONE] shard={args.shard_id:02d} n_local={len(recs)} soc_fail={n_soc_fail} out={out}", run_log_path)
 
 
 if __name__ == "__main__":
