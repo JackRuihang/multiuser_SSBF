@@ -27,6 +27,9 @@ class Config:
         self.num_workers = 4
         self.pin_memory = True
 
+        # model selection
+        self.model_name = "unet"
+
         # model / unet
         self.base_channels = 64
         self.channel_mults = [1, 2, 4, 8]
@@ -41,6 +44,17 @@ class Config:
         self.attn_levels = "all"
         self.context_layernorm = True
         self.use_attn_in_up = True
+
+        # model / DiT
+        self.dit_hidden_size = 256
+        self.dit_depth = 8
+        self.dit_heads = 8
+        self.dit_dim_head = 32
+        self.dit_mlp_ratio = 4.0
+        self.dit_dropout = 0.0
+        self.dit_max_seq_len = 256
+        self.dit_use_conv_stem = True
+        self.dit_prompt_attn_depth = 2
 
         # diffusion
         self.timesteps = 1000

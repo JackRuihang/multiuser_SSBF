@@ -21,6 +21,7 @@ from config.config import Config
 from config.logging_config import setup_logging, log_info
 from dataset.dataset import BeamformingDataset, run_debug_analyses, log_dataset_sinr_summary
 from models.rsrp_cond_ddpm import RSRPConditionalUNet1D, RSRPConditionalDDPM
+from models.rsrp_cond_dit import RSRPConditionalDiT1D
 
 
 def parse_args():
@@ -43,7 +44,17 @@ def parse_args():
     p.add_argument("--num_workers", type=int, default=None)
     p.add_argument("--pin_memory", action=argparse.BooleanOptionalAction, default=None)
 
+    p.add_argument("--model_name", type=str, default=None, choices=["unet", "dit"])
     p.add_argument("--base_channels", type=int, default=None)
+    p.add_argument("--dit_hidden_size", type=int, default=None)
+    p.add_argument("--dit_depth", type=int, default=None)
+    p.add_argument("--dit_heads", type=int, default=None)
+    p.add_argument("--dit_dim_head", type=int, default=None)
+    p.add_argument("--dit_mlp_ratio", type=float, default=None)
+    p.add_argument("--dit_dropout", type=float, default=None)
+    p.add_argument("--dit_max_seq_len", type=int, default=None)
+    p.add_argument("--dit_use_conv_stem", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--dit_prompt_attn_depth", type=int, default=None)
     p.add_argument("--channel_mults", type=int, nargs="+", default=None)
     p.add_argument("--time_dim", type=int, default=None)
     p.add_argument("--context_dim", type=int, default=None)
@@ -124,7 +135,11 @@ def merge_cfg(args):
             setattr(args, k, v)
     defaults = {
         "train_ratio": 0.8, "val_ratio": 0.1, "batch_size": 8, "num_workers": 4, "pin_memory": True,
+        "model_name": "unet",
         "base_channels": 64, "channel_mults": [1, 2, 4, 8], "time_dim": 256, "context_dim": 256,
+        "dit_hidden_size": 256, "dit_depth": 8, "dit_heads": 8, "dit_dim_head": 32,
+        "dit_mlp_ratio": 4.0, "dit_dropout": 0.0, "dit_max_seq_len": 256,
+        "dit_use_conv_stem": True, "dit_prompt_attn_depth": 2,
         "n_prompt_tokens": 8, "attn_depth": 1, "heads": 8, "dim_head": 32, "dropout": 0.0,
         "res_blocks_per_level": 2, "attn_levels": "all", "context_layernorm": True, "use_attn_in_up": True,
         "timesteps": 1000, "beta_start": 1e-4, "beta_end": 2e-2,
@@ -267,9 +282,12 @@ def _output_run_key(args):
         "DFT_codebook_size", "DFT_select_codebook_size",
         "num_groups", "users_per_group", "bs_total_power",
         "bs_antenna_num", "bs_antenna_spacing", "ue_antenna_num", "ofdm_selected_subcarriers",
+        "model_name",
         "base_channels", "channel_mults", "time_dim", "context_dim", "n_prompt_tokens",
         "attn_depth", "heads", "dim_head", "dropout", "res_blocks_per_level", "attn_levels",
         "context_layernorm", "use_attn_in_up",
+        "dit_hidden_size", "dit_depth", "dit_heads", "dit_dim_head", "dit_mlp_ratio",
+        "dit_dropout", "dit_max_seq_len", "dit_use_conv_stem", "dit_prompt_attn_depth",
         "timesteps", "beta_start", "beta_end",
         "lr", "weight_decay", "batch_size", "seed",
         "sinr_loss_weight", "sinr_objective", "sinr_softmin_tau",
@@ -439,12 +457,30 @@ def main():
     in_channels = 2 * k
     prompt_dim = int(in_power.shape[-1])
 
-    net = RSRPConditionalUNet1D(in_channels=in_channels, prompt_dim=prompt_dim, base_channels=args.base_channels,
-                                channel_mults=tuple(args.channel_mults), time_dim=args.time_dim, context_dim=args.context_dim,
-                                n_prompt_tokens=args.n_prompt_tokens, attn_depth=args.attn_depth, heads=args.heads,
-                                dim_head=args.dim_head, dropout=args.dropout, res_blocks_per_level=args.res_blocks_per_level,
-                                attn_levels=parse_attn_levels(args.attn_levels), context_layernorm=args.context_layernorm,
-                                use_attn_in_up=args.use_attn_in_up)
+    if args.model_name == "dit":
+        net = RSRPConditionalDiT1D(
+            in_channels=in_channels,
+            prompt_dim=prompt_dim,
+            hidden_size=args.dit_hidden_size,
+            depth=args.dit_depth,
+            heads=args.dit_heads,
+            dim_head=args.dit_dim_head,
+            mlp_ratio=args.dit_mlp_ratio,
+            dropout=args.dit_dropout,
+            time_dim=args.time_dim,
+            context_dim=args.context_dim,
+            max_seq_len=max(int(args.dit_max_seq_len), int(m)),
+            use_conv_stem=args.dit_use_conv_stem,
+            prompt_attn_depth=args.dit_prompt_attn_depth,
+            context_layernorm=args.context_layernorm,
+        )
+    else:
+        net = RSRPConditionalUNet1D(in_channels=in_channels, prompt_dim=prompt_dim, base_channels=args.base_channels,
+                                    channel_mults=tuple(args.channel_mults), time_dim=args.time_dim, context_dim=args.context_dim,
+                                    n_prompt_tokens=args.n_prompt_tokens, attn_depth=args.attn_depth, heads=args.heads,
+                                    dim_head=args.dim_head, dropout=args.dropout, res_blocks_per_level=args.res_blocks_per_level,
+                                    attn_levels=parse_attn_levels(args.attn_levels), context_layernorm=args.context_layernorm,
+                                    use_attn_in_up=args.use_attn_in_up)
     if is_main(rank) and getattr(args, "print_model_summary", False):
         model_stats = summary(
             net,
