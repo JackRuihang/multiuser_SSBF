@@ -384,6 +384,9 @@ def main():
     Path(args.output_folder).mkdir(parents=True, exist_ok=True)
     setup_logging(args.log_file_path)
 
+    best_ckpt_path = os.path.join(args.output_folder, "checkpoint-best.pth")
+    last_ckpt_path = os.path.join(args.output_folder, "checkpoint-last.pth")
+
     writer = None
     if is_main(rank):
         writer = SummaryWriter(log_dir=os.path.join(args.output_folder, "tensorboard"))
@@ -394,6 +397,11 @@ def main():
         log_info(f"RUN START AT {now}")
         log_info("=" * 80)
         log_info(json.dumps(vars(args), indent=2, ensure_ascii=False))
+        log_info(f"[RUN] run_key={getattr(args, 'run_key', 'disabled')}")
+        log_info(f"[RUN] output_dir={args.output_folder}")
+        log_info(f"[RUN] train_log={args.log_file_path}")
+        log_info(f"[RUN] best_ckpt={best_ckpt_path}")
+        log_info(f"[RUN] last_ckpt={last_ckpt_path}")
         log_info(f"[LOSS CFG] sinr_loss_weight={args.sinr_loss_weight}, sinr_objective={args.sinr_objective}, sinr_softmin_tau={args.sinr_softmin_tau}")
 
     seed = args.seed + rank
@@ -613,12 +621,15 @@ def main():
             if val_loss < best_val_loss:
                 best_val_loss = float(val_loss)
                 best_epoch = int(epoch)
-                save_ckpt(os.path.join(args.output_folder, "checkpoint-best.pth"), ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
-                log_info(f"[BEST] epoch {epoch:03d} | val_loss={best_val_loss:.6f} -> checkpoint-best.pth")
+                save_ckpt(best_ckpt_path, ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
+                log_info(f"[BEST] epoch {epoch:03d} | val_loss={best_val_loss:.6f} -> {best_ckpt_path}")
 
-            save_ckpt(os.path.join(args.output_folder, "checkpoint-last.pth"), ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
+            save_ckpt(last_ckpt_path, ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
+            log_info(f"[CKPT] epoch {epoch:03d} | saved last -> {last_ckpt_path}")
             if (epoch + 1) % args.save_every == 0:
-                save_ckpt(os.path.join(args.output_folder, f"checkpoint-ep{epoch+1:03d}.pth"), ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
+                periodic_ckpt_path = os.path.join(args.output_folder, f"checkpoint-ep{epoch+1:03d}.pth")
+                save_ckpt(periodic_ckpt_path, ddpm.module if isinstance(ddpm, DDP) else ddpm, optimizer, scaler, scheduler, epoch, args, best_val_loss=best_val_loss, best_epoch=best_epoch)
+                log_info(f"[CKPT] epoch {epoch:03d} | saved periodic -> {periodic_ckpt_path}")
 
     if is_main(rank) and writer is not None:
         writer.close()
